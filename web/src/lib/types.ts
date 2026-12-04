@@ -114,6 +114,25 @@ export interface ScanConfig {
   max_dom_xss_endpoints?: number;
   skip_global_injection?: boolean;
   skip_static_assets?: boolean;
+  // Expert / lab options (internal/web/scans.go createScanRequest).
+  allow_insecure_tls?: boolean;
+  randomize_tls_fingerprint?: boolean;
+  idor_candidates?: string[];
+  idor_enumerate?: boolean;
+  idor_enumerate_n?: number;
+  enable_role_param?: boolean;
+  enable_access_control_pages?: boolean;
+  enable_role_write?: boolean;
+  enable_admin_step_probe?: boolean;
+  enable_object_family_probe?: boolean;
+  ssrf_callback_url?: string;
+  ssrf_callback_poll_url?: string;
+  xxe_callback_url?: string;
+  xxe_callback_poll_url?: string;
+  xxe_body_url?: string;
+  xxe_body?: string;
+  command_injection_callback_url?: string;
+  command_injection_callback_poll_url?: string;
 }
 
 export interface Scan {
