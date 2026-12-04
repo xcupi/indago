@@ -96,6 +96,14 @@ export default function Scans() {
     skipPrototypePollution: false,
     skipCachePoisoning: false,
     skipFileUpload: false,
+    skipPathTraversal: false,
+    skipSecurityHeaders: false,
+    skipMethodTLS: false,
+    skipWebSocket: false,
+    skipHostHeader: false,
+    skipJWT: false,
+    openapiSpecURL: "",
+    openapiSpecJSON: "",
     enableCommandInjection: false,
     enableSSTI: false,
     enableSQLi: false,
@@ -333,6 +341,12 @@ export default function Scans() {
         skip_prototype_pollution: form.skipPrototypePollution,
         skip_cache_poisoning: form.skipCachePoisoning,
         skip_file_upload: form.skipFileUpload,
+        skip_path_traversal: form.skipPathTraversal,
+        skip_security_headers: form.skipSecurityHeaders,
+        skip_method_tls: form.skipMethodTLS,
+        skip_websocket: form.skipWebSocket,
+        skip_host_header: form.skipHostHeader,
+        skip_jwt: form.skipJWT,
         enable_command_injection: form.enableCommandInjection,
         enable_ssti: form.enableSSTI,
         enable_sqli: form.enableSQLi,
@@ -347,6 +361,10 @@ export default function Scans() {
         recon_level: form.recon,
       };
       if (form.maxCandidates > 0) body.max_candidates = form.maxCandidates;
+      const openapiURL = form.openapiSpecURL.trim();
+      if (openapiURL) body.openapi_spec_url = openapiURL;
+      const openapiJSON = form.openapiSpecJSON.trim();
+      if (openapiJSON) body.openapi_spec_json = openapiJSON;
       const proxies = form.proxyPool
         .split(/[\n,]/)
         .map((s) => s.trim())
@@ -594,6 +612,29 @@ export default function Scans() {
                     ))}
                   </select>
                 </Field>
+                <Field
+                  label="OpenAPI / Swagger URL"
+                  hint="Optional. Fetched once with a read-only GET through the scope-enforcing engine; must be in scope."
+                  className="sm:col-span-2"
+                >
+                  <Input
+                    value={form.openapiSpecURL}
+                    onChange={(e) => setForm({ ...form, openapiSpecURL: e.target.value })}
+                    placeholder="https://target.example/openapi.yaml"
+                  />
+                </Field>
+                <Field
+                  label="Inline OpenAPI / Swagger spec (JSON or YAML)"
+                  hint="Optional. Paste an OpenAPI 3.x or Swagger 2.0 document in JSON or YAML; its declared endpoints are registered for discovery."
+                  className="sm:col-span-2"
+                >
+                  <Textarea
+                    rows={3}
+                    value={form.openapiSpecJSON}
+                    onChange={(e) => setForm({ ...form, openapiSpecJSON: e.target.value })}
+                    placeholder={'openapi: 3.0.0\npaths:\n  /api/items:\n    get: {}'}
+                  />
+                </Field>
                 <div className="grid grid-cols-3 gap-2 sm:col-span-2">
                   <div className="flex flex-col gap-1.5">
                     <div className="flex items-center gap-1">
@@ -645,6 +686,12 @@ export default function Scans() {
                       ["skipPrototypePollution", "Prototype pollution"],
                       ["skipCachePoisoning", "Cache poisoning"],
                       ["skipFileUpload", "File upload"],
+                      ["skipPathTraversal", "Path traversal / LFI"],
+                      ["skipSecurityHeaders", "Security headers"],
+                      ["skipMethodTLS", "Method / TLS"],
+                      ["skipWebSocket", "WebSocket"],
+                      ["skipHostHeader", "Host header"],
+                      ["skipJWT", "JWT hygiene"],
                     ].map(([key, label]) => (
                       <label key={key} className="flex items-center gap-2 text-xs text-foreground">
                         <Switch
@@ -744,7 +791,7 @@ export default function Scans() {
                     </div>
                     {caps.data?.oast_enabled ? (
                       <p className="mt-1 text-[10px] text-emerald-700 dark:text-emerald-400">
-                        Built-in OAST collaborator active — SSRF/XXE/CMDi callbacks wired automatically
+                        Built-in OAST collaborator active — SSRF/XXE/CMDi/Stored XSS callbacks wired automatically
                         {caps.data?.oast_callback_url ? ` (${caps.data.oast_callback_url})` : ""}.
                       </p>
                     ) : (

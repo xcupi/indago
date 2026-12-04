@@ -94,6 +94,14 @@ export interface ScanConfig {
   skip_prototype_pollution?: boolean;
   skip_cache_poisoning?: boolean;
   skip_file_upload?: boolean;
+  skip_path_traversal?: boolean;
+  skip_security_headers?: boolean;
+  skip_method_tls?: boolean;
+  skip_websocket?: boolean;
+  skip_host_header?: boolean;
+  skip_jwt?: boolean;
+  openapi_spec_json?: string;
+  openapi_spec_url?: string;
   enable_command_injection?: boolean;
   enable_ssti?: boolean;
   enable_sqli?: boolean;
