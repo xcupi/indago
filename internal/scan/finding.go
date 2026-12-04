@@ -75,6 +75,13 @@ type findingDetail struct {
 	// "rejected" attempts — while a 403 (a filter rejecting the payload)
 	// stays eligible, because that is the bypass case the fallback exists for.
 	Throttled bool `json:"throttled,omitempty"`
+	// CollapsedInjectionPointIDs/ThrottledInjectionPointIDs: set only on the
+	// scan-level block rollup row (see blockRollupDedupKey). The rollup has
+	// no single InjectionPointID, so it records every distinct point it
+	// absorbed, and separately each one that showed 429/503, so the
+	// evasion-escalation throttle gate stays per point even when collapsed.
+	CollapsedInjectionPointIDs []domain.ID `json:"collapsed_injection_point_ids,omitempty"`
+	ThrottledInjectionPointIDs []domain.ID `json:"throttled_injection_point_ids,omitempty"`
 
 	// CaptchaSuspected/CaptchaLabel: see upsertCaptchaFinding. Set only on a
 	// diagnostic Finding recording a CAPTCHA/bot-challenge that newly
@@ -347,11 +354,21 @@ func upsertBlockFinding(ctx context.Context, st store.Store, scanID domain.ID, e
 	if err != nil {
 		return nil, fmt.Errorf("list findings for block correlation: %w", err)
 	}
+	rollupKey := blockRollupDedupKey(scanID)
+	var rollup *domain.Finding
+	distinct := 0
 	for _, f := range existing {
 		if f.VulnClass != domain.VulnReflectedXSS {
 			continue
 		}
 		d := decodeFindingDetail(f.Detail)
+		if d.DedupKey == rollupKey {
+			rollup = f
+			continue
+		}
+		if d.BlockSuspected {
+			distinct++
+		}
 		if d.DedupKey != key {
 			continue
 		}
@@ -366,6 +383,10 @@ func upsertBlockFinding(ctx context.Context, st store.Store, scanID domain.ID, e
 			return nil, fmt.Errorf("update block finding: %w", err)
 		}
 		return f, nil
+	}
+
+	if distinct >= maxDistinctBlockFindingsPerScan {
+		return upsertBlockRollup(ctx, st, scanID, rollup, ep, injectionPointID, detail, throttled, testCaseID)
 	}
 
 	sc, err := st.Scans().Get(ctx, scanID)
@@ -394,6 +415,69 @@ func upsertBlockFinding(ctx context.Context, st store.Store, scanID domain.ID, e
 		return nil, fmt.Errorf("create block finding: %w", err)
 	}
 	return f, nil
+}
+
+// maxDistinctBlockFindingsPerScan bounds how many per-injection-point block
+// diagnostics one scan creates. A target that 403s everything would otherwise
+// produce one near-identical Info row per parameter, drowning real findings.
+// Points beyond the cap collapse into a single scan-level rollup row (see
+// upsertBlockRollup); points already recorded keep their own row.
+const maxDistinctBlockFindingsPerScan = 15
+
+// blockRollupDedupKey keys the single scan-level rollup row. The "\x00block_rollup"
+// suffix is disjoint from blockFindingDedupKey/findingDedupKey shapes.
+func blockRollupDedupKey(scanID domain.ID) string {
+	return string(scanID) + "\x00block_rollup"
+}
+
+// upsertBlockRollup absorbs a block signal at a NEW injection point once the
+// scan already holds maxDistinctBlockFindingsPerScan individual block rows.
+// Same Verdict/Severity contract as upsertBlockFinding. Evidence is not
+// discarded: every TestCase ID and every collapsed injection point is kept,
+// and 429/503 points are listed individually so the evasion-escalation
+// throttle gate (AGENTS.md §2.2/§3) stays per point.
+func upsertBlockRollup(ctx context.Context, st store.Store, scanID domain.ID, rollup *domain.Finding, ep *domain.Endpoint, injectionPointID domain.ID, detail string, throttled bool, testCaseID domain.ID) (*domain.Finding, error) {
+	now := time.Now()
+	create := rollup == nil
+	var d findingDetail
+	if create {
+		sc, err := st.Scans().Get(ctx, scanID)
+		if err != nil {
+			return nil, fmt.Errorf("load scan: %w", err)
+		}
+		d = findingDetail{DedupKey: blockRollupDedupKey(scanID)}
+		rollup = &domain.Finding{
+			ID: domain.NewID(), ScanID: scanID, ProjectID: sc.ProjectID, VulnClass: domain.VulnReflectedXSS,
+			Verdict: domain.VerdictInconclusive, Severity: domain.SeverityInfo, Confidence: domain.ConfidenceMedium,
+			Provenance: domain.Provenance{Engine: "reflected-xss", DiscoverySource: ep.Source, DetectedAt: now, AIAssisted: false},
+			CreatedAt:  now,
+		}
+	} else {
+		d = decodeFindingDetail(rollup.Detail)
+	}
+	d.Occurrences++
+	d.TestCaseIDs = appendUniqueID(d.TestCaseIDs, testCaseID)
+	d.CollapsedInjectionPointIDs = appendUniqueID(d.CollapsedInjectionPointIDs, injectionPointID)
+	if throttled {
+		d.ThrottledInjectionPointIDs = appendUniqueID(d.ThrottledInjectionPointIDs, injectionPointID)
+	}
+	d.BlockSuspected = true
+	d.Throttled = d.Throttled || throttled
+	d.BlockDetail = detail
+	rollup.Title = fmt.Sprintf("Additional possible block/filter notices collapsed (%d more points; latest %s %s)", len(d.CollapsedInjectionPointIDs), ep.Method, endpointLabel(ep.URL))
+	rollup.Summary = blockSummaryText(detail, d.Throttled)
+	rollup.Detail = d.encode()
+	rollup.UpdatedAt = now
+	if create {
+		if err := st.Findings().Create(ctx, rollup); err != nil {
+			return nil, fmt.Errorf("create block rollup finding: %w", err)
+		}
+		return rollup, nil
+	}
+	if err := st.Findings().Update(ctx, rollup); err != nil {
+		return nil, fmt.Errorf("update block rollup finding: %w", err)
+	}
+	return rollup, nil
 }
 
 // blockSummaryText composes the operator-facing note for a block diagnostic. It
