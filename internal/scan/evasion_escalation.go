@@ -229,6 +229,11 @@ func selectEvasionEscalationSources(cases []*domain.TestCase, jobs []*domain.Tes
 		if d.Throttled {
 			throttled[finding.InjectionPointID] = true
 		}
+		// The scan-level block rollup has no InjectionPointID of its own; it
+		// lists each collapsed 429/503 point so the gate stays per point.
+		for _, id := range d.ThrottledInjectionPointIDs {
+			throttled[id] = true
+		}
 	}
 
 	byInjection := map[domain.ID]evasionEscalationSource{}

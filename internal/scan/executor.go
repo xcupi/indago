@@ -320,7 +320,7 @@ func (e *executor) run(ctx context.Context, job *domain.TestJob, tc *domain.Test
 		}
 		if res.captchaSuspected {
 			e.recordCaptchaFinding(ctx, job, ep, focus, res.captchaLabel, tc.ID)
-			e.reportBlock(job.ScanID, res.captchaLabel+" challenge appeared during candidate testing; scan paused")
+			e.reportBlock(job.ScanID, formatCaptchaPauseReason(res.captchaLabel))
 		}
 		return res
 	case focus != nil:
@@ -339,11 +339,26 @@ func (e *executor) run(ctx context.Context, job *domain.TestJob, tc *domain.Test
 		}
 		if res.captchaSuspected {
 			e.recordCaptchaFinding(ctx, job, ep, focus, res.captchaLabel, tc.ID)
-			e.reportBlock(job.ScanID, res.captchaLabel+" challenge appeared during candidate testing; scan paused")
+			e.reportBlock(job.ScanID, formatCaptchaPauseReason(res.captchaLabel))
 		}
 		return res
 	default:
 		return e.runBaselineOnly(ctx, tc, ep, params)
+	}
+}
+
+// formatCaptchaPauseReason builds the pause reason for a CAPTCHA signal without
+// doubling the word when the detector's label already says "challenge"
+// (e.g. "Cloudflare challenge" must not become "... challenge challenge").
+func formatCaptchaPauseReason(label string) string {
+	label = strings.TrimSpace(label)
+	switch {
+	case label == "":
+		return "CAPTCHA challenge appeared during candidate testing; scan paused"
+	case strings.Contains(strings.ToLower(label), "challenge"):
+		return fmt.Sprintf("%s appeared during candidate testing; scan paused", label)
+	default:
+		return fmt.Sprintf("%s challenge appeared during candidate testing; scan paused", label)
 	}
 }
 
