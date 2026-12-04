@@ -58,25 +58,25 @@ func mapGetErr(err error) error {
 
 // Accessors.
 
-func (d *DB) Projects() store.ProjectRepo               { return &projectRepo{d.db} }
-func (d *DB) AuthProfiles() store.AuthProfileRepo       { return &authProfileRepo{d.db} }
-func (d *DB) Targets() store.TargetRepo                 { return &targetRepo{d.db} }
-func (d *DB) Scopes() store.ScopeRepo                   { return &scopeRepo{d.db} }
-func (d *DB) Scans() store.ScanRepo                     { return &scanRepo{d.db} }
-func (d *DB) Endpoints() store.EndpointRepo             { return &endpointRepo{d.db} }
-func (d *DB) Parameters() store.ParameterRepo           { return &parameterRepo{d.db} }
-func (d *DB) InjectionPoints() store.InjectionPointRepo { return &injectionPointRepo{d.db} }
-func (d *DB) Jobs() store.JobRepo                       { return &jobRepo{d.db} }
-func (d *DB) TestCases() store.TestCaseRepo             { return &testCaseRepo{d.db} }
-func (d *DB) Findings() store.FindingRepo               { return &findingRepo{d.db} }
-func (d *DB) Evidence() store.EvidenceRepo              { return &evidenceRepo{d.db} }
-func (d *DB) Sessions() store.SessionRepo               { return &sessionRepo{d.db} }
-func (d *DB) Reports() store.ReportRepo                 { return &reportRepo{d.db} }
-func (d *DB) AITasks() store.AITaskRepo                 { return &aiTaskRepo{d.db} }
+func (d *DB) Projects() store.ProjectRepo               { return &projectRepo{d.db, d.reader()} }
+func (d *DB) AuthProfiles() store.AuthProfileRepo       { return &authProfileRepo{d.db, d.reader()} }
+func (d *DB) Targets() store.TargetRepo                 { return &targetRepo{d.db, d.reader()} }
+func (d *DB) Scopes() store.ScopeRepo                   { return &scopeRepo{d.db, d.reader()} }
+func (d *DB) Scans() store.ScanRepo                     { return &scanRepo{d.db, d.reader()} }
+func (d *DB) Endpoints() store.EndpointRepo             { return &endpointRepo{d.db, d.reader()} }
+func (d *DB) Parameters() store.ParameterRepo           { return &parameterRepo{d.db, d.reader()} }
+func (d *DB) InjectionPoints() store.InjectionPointRepo { return &injectionPointRepo{d.db, d.reader()} }
+func (d *DB) Jobs() store.JobRepo                       { return &jobRepo{d.db, d.reader()} }
+func (d *DB) TestCases() store.TestCaseRepo             { return &testCaseRepo{d.db, d.reader()} }
+func (d *DB) Findings() store.FindingRepo               { return &findingRepo{d.db, d.reader()} }
+func (d *DB) Evidence() store.EvidenceRepo              { return &evidenceRepo{d.db, d.reader()} }
+func (d *DB) Sessions() store.SessionRepo               { return &sessionRepo{d.db, d.reader()} }
+func (d *DB) Reports() store.ReportRepo                 { return &reportRepo{d.db, d.reader()} }
+func (d *DB) AITasks() store.AITaskRepo                 { return &aiTaskRepo{d.db, d.reader()} }
 
 // --- Project ---
 
-type projectRepo struct{ db *sql.DB }
+type projectRepo struct{ db, rdb *sql.DB }
 
 func (r *projectRepo) Create(ctx context.Context, p *domain.Project) error {
 	_, err := r.db.ExecContext(ctx,
@@ -97,13 +97,13 @@ func scanProject(sc scanner) (*domain.Project, error) {
 }
 
 func (r *projectRepo) Get(ctx context.Context, id domain.ID) (*domain.Project, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT id, name, notes, auth_state_path, hunting_user_agent, hunting_user_agent_replace, created_at, updated_at FROM projects WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT id, name, notes, auth_state_path, hunting_user_agent, hunting_user_agent_replace, created_at, updated_at FROM projects WHERE id=?`, id)
 	p, err := scanProject(row)
 	return p, mapGetErr(err)
 }
 
 func (r *projectRepo) List(ctx context.Context) ([]*domain.Project, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, name, notes, auth_state_path, hunting_user_agent, hunting_user_agent_replace, created_at, updated_at FROM projects ORDER BY created_at`)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT id, name, notes, auth_state_path, hunting_user_agent, hunting_user_agent_replace, created_at, updated_at FROM projects ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func (r *projectRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Auth profile ---
 
-type authProfileRepo struct{ db *sql.DB }
+type authProfileRepo struct{ db, rdb *sql.DB }
 
 func (r *authProfileRepo) Create(ctx context.Context, p *domain.AuthProfile) error {
 	_, err := r.db.ExecContext(ctx,
@@ -154,13 +154,13 @@ func scanAuthProfile(sc scanner) (*domain.AuthProfile, error) {
 }
 
 func (r *authProfileRepo) Get(ctx context.Context, id domain.ID) (*domain.AuthProfile, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT id, project_id, name, login_url, success_url, state_path, created_at, updated_at FROM auth_profiles WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT id, project_id, name, login_url, success_url, state_path, created_at, updated_at FROM auth_profiles WHERE id=?`, id)
 	p, err := scanAuthProfile(row)
 	return p, mapGetErr(err)
 }
 
 func (r *authProfileRepo) ListByProject(ctx context.Context, projectID domain.ID) ([]*domain.AuthProfile, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, project_id, name, login_url, success_url, state_path, created_at, updated_at FROM auth_profiles WHERE project_id=? ORDER BY created_at`, projectID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT id, project_id, name, login_url, success_url, state_path, created_at, updated_at FROM auth_profiles WHERE project_id=? ORDER BY created_at`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +190,7 @@ func (r *authProfileRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Target ---
 
-type targetRepo struct{ db *sql.DB }
+type targetRepo struct{ db, rdb *sql.DB }
 
 func (r *targetRepo) Create(ctx context.Context, t *domain.Target) error {
 	_, err := r.db.ExecContext(ctx,
@@ -211,13 +211,13 @@ func scanTarget(sc scanner) (*domain.Target, error) {
 }
 
 func (r *targetRepo) Get(ctx context.Context, id domain.ID) (*domain.Target, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT id, project_id, name, base_url, auth_profile_id, created_at, updated_at FROM targets WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT id, project_id, name, base_url, auth_profile_id, created_at, updated_at FROM targets WHERE id=?`, id)
 	t, err := scanTarget(row)
 	return t, mapGetErr(err)
 }
 
 func (r *targetRepo) ListByProject(ctx context.Context, projectID domain.ID) ([]*domain.Target, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, project_id, name, base_url, auth_profile_id, created_at, updated_at FROM targets WHERE project_id=? ORDER BY created_at`, projectID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT id, project_id, name, base_url, auth_profile_id, created_at, updated_at FROM targets WHERE project_id=? ORDER BY created_at`, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -247,7 +247,7 @@ func (r *targetRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Scope ---
 
-type scopeRepo struct{ db *sql.DB }
+type scopeRepo struct{ db, rdb *sql.DB }
 
 func (r *scopeRepo) Create(ctx context.Context, s *domain.Scope) error {
 	inc, _ := jsonEncode(s.IncludeHosts)
@@ -286,13 +286,13 @@ func scanScope(sc scanner) (*domain.Scope, error) {
 const scopeCols = `id, project_id, include_hosts, exclude_hosts, subdomain_only_hosts, include_path_prefixes, exclude_path_prefixes, allow_subdomains, allowed_origins, allow_any_scheme_ports, created_at, updated_at`
 
 func (r *scopeRepo) Get(ctx context.Context, id domain.ID) (*domain.Scope, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+scopeCols+` FROM scopes WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+scopeCols+` FROM scopes WHERE id=?`, id)
 	s, err := scanScope(row)
 	return s, mapGetErr(err)
 }
 
 func (r *scopeRepo) GetByProject(ctx context.Context, projectID domain.ID) (*domain.Scope, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+scopeCols+` FROM scopes WHERE project_id=? ORDER BY created_at LIMIT 1`, projectID)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+scopeCols+` FROM scopes WHERE project_id=? ORDER BY created_at LIMIT 1`, projectID)
 	s, err := scanScope(row)
 	return s, mapGetErr(err)
 }
@@ -317,7 +317,7 @@ func (r *scopeRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Scan ---
 
-type scanRepo struct{ db *sql.DB }
+type scanRepo struct{ db, rdb *sql.DB }
 
 const scanCols = `id, project_id, target_id, name, state, profile, config, stop_policy, session_id, stats, error, created_at, started_at, updated_at, ended_at, seed_urls, discovery_state`
 
@@ -354,7 +354,7 @@ func scanScan(sc scanner) (*domain.Scan, error) {
 }
 
 func (r *scanRepo) Get(ctx context.Context, id domain.ID) (*domain.Scan, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+scanCols+` FROM scans WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+scanCols+` FROM scans WHERE id=?`, id)
 	s, err := scanScan(row)
 	return s, mapGetErr(err)
 }
@@ -365,7 +365,7 @@ func (r *scanRepo) listWhere(ctx context.Context, where string, args ...any) ([]
 		q += ` WHERE ` + where
 	}
 	q += ` ORDER BY created_at`
-	rows, err := r.db.QueryContext(ctx, q, args...)
+	rows, err := r.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -408,7 +408,7 @@ func (r *scanRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Endpoint ---
 
-type endpointRepo struct{ db *sql.DB }
+type endpointRepo struct{ db, rdb *sql.DB }
 
 const endpointCols = `id, scan_id, url, method, source, content_type, request_body, fingerprint, created_at`
 
@@ -430,13 +430,13 @@ func scanEndpoint(sc scanner) (*domain.Endpoint, error) {
 }
 
 func (r *endpointRepo) Get(ctx context.Context, id domain.ID) (*domain.Endpoint, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+endpointCols+` FROM endpoints WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+endpointCols+` FROM endpoints WHERE id=?`, id)
 	e, err := scanEndpoint(row)
 	return e, mapGetErr(err)
 }
 
 func (r *endpointRepo) ListByScan(ctx context.Context, scanID domain.ID) ([]*domain.Endpoint, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+endpointCols+` FROM endpoints WHERE scan_id=? ORDER BY created_at`, scanID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+endpointCols+` FROM endpoints WHERE scan_id=? ORDER BY created_at`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +459,7 @@ func (r *endpointRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Parameter ---
 
-type parameterRepo struct{ db *sql.DB }
+type parameterRepo struct{ db, rdb *sql.DB }
 
 const parameterCols = `id, scan_id, endpoint_id, name, location, example, examples, source, created_at, form_group`
 
@@ -482,13 +482,13 @@ func scanParameter(sc scanner) (*domain.Parameter, error) {
 }
 
 func (r *parameterRepo) Get(ctx context.Context, id domain.ID) (*domain.Parameter, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+parameterCols+` FROM parameters WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+parameterCols+` FROM parameters WHERE id=?`, id)
 	p, err := scanParameter(row)
 	return p, mapGetErr(err)
 }
 
 func (r *parameterRepo) queryList(ctx context.Context, where string, arg domain.ID) ([]*domain.Parameter, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+parameterCols+` FROM parameters WHERE `+where+` ORDER BY created_at`, arg)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+parameterCols+` FROM parameters WHERE `+where+` ORDER BY created_at`, arg)
 	if err != nil {
 		return nil, err
 	}
@@ -517,9 +517,12 @@ func (r *parameterRepo) AppendExamples(ctx context.Context, id domain.ID, values
 	if len(values) == 0 {
 		return nil
 	}
-	cur, err := r.Get(ctx, id)
+	// Read-modify-write: read the current list on the writer handle so the
+	// merge never starts from a snapshot older than the writer's own commits.
+	row := r.db.QueryRowContext(ctx, `SELECT `+parameterCols+` FROM parameters WHERE id=?`, id)
+	cur, err := scanParameter(row)
 	if err != nil {
-		return err
+		return mapGetErr(err)
 	}
 	merged := store.AppendDistinctExamples(cur.Examples, values, max)
 	if slices.Equal(merged, cur.Examples) {
@@ -536,7 +539,7 @@ func (r *parameterRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- InjectionPoint ---
 
-type injectionPointRepo struct{ db *sql.DB }
+type injectionPointRepo struct{ db, rdb *sql.DB }
 
 const injCols = `id, scan_id, endpoint_id, parameter_id, location, created_at`
 
@@ -558,13 +561,13 @@ func scanInjectionPoint(sc scanner) (*domain.InjectionPoint, error) {
 }
 
 func (r *injectionPointRepo) Get(ctx context.Context, id domain.ID) (*domain.InjectionPoint, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+injCols+` FROM injection_points WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+injCols+` FROM injection_points WHERE id=?`, id)
 	ip, err := scanInjectionPoint(row)
 	return ip, mapGetErr(err)
 }
 
 func (r *injectionPointRepo) ListByScan(ctx context.Context, scanID domain.ID) ([]*domain.InjectionPoint, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+injCols+` FROM injection_points WHERE scan_id=? ORDER BY created_at`, scanID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+injCols+` FROM injection_points WHERE scan_id=? ORDER BY created_at`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +590,7 @@ func (r *injectionPointRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Job ---
 
-type jobRepo struct{ db *sql.DB }
+type jobRepo struct{ db, rdb *sql.DB }
 
 const jobCols = `id, scan_id, type, state, priority, target, payload, attempts, max_attempts, lease_id, leased_until, last_error, available_at, created_at, updated_at`
 
@@ -617,13 +620,13 @@ func scanJob(sc scanner) (*domain.TestJob, error) {
 }
 
 func (r *jobRepo) Get(ctx context.Context, id domain.ID) (*domain.TestJob, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE id=?`, id)
 	j, err := scanJob(row)
 	return j, mapGetErr(err)
 }
 
 func (r *jobRepo) listWhere(ctx context.Context, where string, args ...any) ([]*domain.TestJob, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE `+where+` ORDER BY priority DESC, created_at`, args...)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE `+where+` ORDER BY priority DESC, created_at`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -663,7 +666,7 @@ func (r *jobRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- TestCase ---
 
-type testCaseRepo struct{ db *sql.DB }
+type testCaseRepo struct{ db, rdb *sql.DB }
 
 const testCaseCols = `id, scan_id, job_id, injection_point_id, vuln_class, status, note, created_at, updated_at,
 	attempt, outcome, method, url, http_status, duration_ms, error, evidence_ids, started_at, finished_at, detail`
@@ -697,13 +700,13 @@ func scanTestCase(sc scanner) (*domain.TestCase, error) {
 }
 
 func (r *testCaseRepo) Get(ctx context.Context, id domain.ID) (*domain.TestCase, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+testCaseCols+` FROM test_cases WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+testCaseCols+` FROM test_cases WHERE id=?`, id)
 	tc, err := scanTestCase(row)
 	return tc, mapGetErr(err)
 }
 
 func (r *testCaseRepo) ListByScan(ctx context.Context, scanID domain.ID) ([]*domain.TestCase, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+testCaseCols+` FROM test_cases WHERE scan_id=? ORDER BY created_at`, scanID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+testCaseCols+` FROM test_cases WHERE scan_id=? ORDER BY created_at`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +741,7 @@ func nonNilIDs(in []domain.ID) []domain.ID {
 
 // --- Finding ---
 
-type findingRepo struct{ db *sql.DB }
+type findingRepo struct{ db, rdb *sql.DB }
 
 const findingCols = `id, scan_id, project_id, vuln_class, verdict, severity, confidence, title, summary, endpoint_id, injection_point_id, parameter_id, location, evidence_ids, provenance, detail, created_at, updated_at`
 
@@ -771,13 +774,13 @@ func scanFinding(sc scanner) (*domain.Finding, error) {
 }
 
 func (r *findingRepo) Get(ctx context.Context, id domain.ID) (*domain.Finding, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+findingCols+` FROM findings WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+findingCols+` FROM findings WHERE id=?`, id)
 	f, err := scanFinding(row)
 	return f, mapGetErr(err)
 }
 
 func (r *findingRepo) listWhere(ctx context.Context, where string, arg domain.ID) ([]*domain.Finding, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+findingCols+` FROM findings WHERE `+where+` ORDER BY created_at`, arg)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+findingCols+` FROM findings WHERE `+where+` ORDER BY created_at`, arg)
 	if err != nil {
 		return nil, err
 	}
@@ -818,7 +821,7 @@ func (r *findingRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Evidence ---
 
-type evidenceRepo struct{ db *sql.DB }
+type evidenceRepo struct{ db, rdb *sql.DB }
 
 const evidenceCols = `id, scan_id, finding_id, kind, media_type, blob_path, size, sha256, note, created_at`
 
@@ -840,13 +843,13 @@ func scanEvidence(sc scanner) (*domain.Evidence, error) {
 }
 
 func (r *evidenceRepo) Get(ctx context.Context, id domain.ID) (*domain.Evidence, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+evidenceCols+` FROM evidence WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+evidenceCols+` FROM evidence WHERE id=?`, id)
 	e, err := scanEvidence(row)
 	return e, mapGetErr(err)
 }
 
 func (r *evidenceRepo) queryList(ctx context.Context, where string, arg domain.ID) ([]*domain.Evidence, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+evidenceCols+` FROM evidence WHERE `+where+` ORDER BY created_at`, arg)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+evidenceCols+` FROM evidence WHERE `+where+` ORDER BY created_at`, arg)
 	if err != nil {
 		return nil, err
 	}
@@ -877,7 +880,7 @@ func (r *evidenceRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Session ---
 
-type sessionRepo struct{ db *sql.DB }
+type sessionRepo struct{ db, rdb *sql.DB }
 
 const sessionCols = `id, scan_id, mode, state, state_path, expires_at, last_error, created_at, updated_at`
 
@@ -902,13 +905,13 @@ func scanSession(sc scanner) (*domain.Session, error) {
 }
 
 func (r *sessionRepo) Get(ctx context.Context, id domain.ID) (*domain.Session, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM sessions WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM sessions WHERE id=?`, id)
 	s, err := scanSession(row)
 	return s, mapGetErr(err)
 }
 
 func (r *sessionRepo) GetByScan(ctx context.Context, scanID domain.ID) (*domain.Session, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM sessions WHERE scan_id=? ORDER BY created_at DESC LIMIT 1`, scanID)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM sessions WHERE scan_id=? ORDER BY created_at DESC LIMIT 1`, scanID)
 	s, err := scanSession(row)
 	return s, mapGetErr(err)
 }
@@ -927,7 +930,7 @@ func (r *sessionRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- Report ---
 
-type reportRepo struct{ db *sql.DB }
+type reportRepo struct{ db, rdb *sql.DB }
 
 const reportCols = `id, scan_id, project_id, format, template, path, summary, created_at`
 
@@ -951,13 +954,13 @@ func scanReport(sc scanner) (*domain.Report, error) {
 }
 
 func (r *reportRepo) Get(ctx context.Context, id domain.ID) (*domain.Report, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+reportCols+` FROM reports WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+reportCols+` FROM reports WHERE id=?`, id)
 	rep, err := scanReport(row)
 	return rep, mapGetErr(err)
 }
 
 func (r *reportRepo) ListByScan(ctx context.Context, scanID domain.ID) ([]*domain.Report, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+reportCols+` FROM reports WHERE scan_id=? ORDER BY created_at`, scanID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+reportCols+` FROM reports WHERE scan_id=? ORDER BY created_at`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -980,7 +983,7 @@ func (r *reportRepo) Delete(ctx context.Context, id domain.ID) error {
 
 // --- AITask ---
 
-type aiTaskRepo struct{ db *sql.DB }
+type aiTaskRepo struct{ db, rdb *sql.DB }
 
 const aiTaskCols = `id, scan_id, kind, state, provider, model, advisory, prompt_tokens, completion_tokens, total_tokens, request, response, error, created_at, updated_at`
 
@@ -1005,13 +1008,13 @@ func scanAITask(sc scanner) (*domain.AITask, error) {
 }
 
 func (r *aiTaskRepo) Get(ctx context.Context, id domain.ID) (*domain.AITask, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT `+aiTaskCols+` FROM ai_tasks WHERE id=?`, id)
+	row := r.rdb.QueryRowContext(ctx, `SELECT `+aiTaskCols+` FROM ai_tasks WHERE id=?`, id)
 	t, err := scanAITask(row)
 	return t, mapGetErr(err)
 }
 
 func (r *aiTaskRepo) ListByScan(ctx context.Context, scanID domain.ID) ([]*domain.AITask, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+aiTaskCols+` FROM ai_tasks WHERE scan_id=? ORDER BY created_at`, scanID)
+	rows, err := r.rdb.QueryContext(ctx, `SELECT `+aiTaskCols+` FROM ai_tasks WHERE scan_id=? ORDER BY created_at`, scanID)
 	if err != nil {
 		return nil, err
 	}

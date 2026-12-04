@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,12 @@ import (
 
 	"github.com/indago/indago/internal/store"
 )
+
+// readPoolSize is the number of concurrent read-only connections opened for a
+// file-backed database. Reads (UI polling, status, listings) use this pool so
+// they never queue behind the single serialized writer connection; WAL lets
+// them proceed concurrently with an in-progress write.
+const readPoolSize = 4
 
 // closeCheckpointTimeout bounds the WAL checkpoint Close runs before closing
 // the handle. The busy timeout is 5s, so a checkpoint that cannot complete
@@ -25,7 +32,14 @@ const closeCheckpointTimeout = 5 * time.Second
 
 // DB is the SQLite-backed store.
 type DB struct {
+	// db is the serialized single-writer handle (one connection). Every write,
+	// migration and transaction goes through it.
 	db *sql.DB
+
+	// readDB is a concurrent, query_only pool used for read-only queries on
+	// file-backed databases. It is nil for in-memory databases, where a second
+	// pool would open a separate, empty database; reads then use db.
+	readDB *sql.DB
 
 	// closeOnce makes Close idempotent: shutdown code closes the store
 	// explicitly and defers a safety-net Close, and a second checkpoint on a
@@ -45,9 +59,9 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open: %w", err)
 	}
-	// Single-user, local-first: serialize access with one connection to avoid
-	// writer-lock contention. WAL still provides durability benefits. This can
-	// be revisited (separate read pool) if read concurrency becomes a need.
+	// One writer connection serializes writes and avoids writer-lock
+	// contention; reads go through a separate pool (see below) so they do not
+	// queue behind writes.
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetConnMaxLifetime(0)
 
@@ -55,7 +69,43 @@ func Open(path string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("sqlite: ping: %w", err)
 	}
-	return &DB{db: sqlDB}, nil
+	d := &DB{db: sqlDB}
+	if isMemoryPath(path) {
+		return d, nil
+	}
+
+	// The writer has already switched the file to WAL (journal_mode is
+	// persistent), so the read pool only needs its per-connection pragmas.
+	readDB, err := sql.Open("sqlite", buildReadDSN(path))
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("sqlite: open read pool: %w", err)
+	}
+	readDB.SetMaxOpenConns(readPoolSize)
+	readDB.SetMaxIdleConns(readPoolSize)
+	readDB.SetConnMaxLifetime(0)
+	if err := readDB.PingContext(context.Background()); err != nil {
+		_ = readDB.Close()
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("sqlite: ping read pool: %w", err)
+	}
+	d.readDB = readDB
+	return d, nil
+}
+
+// isMemoryPath reports whether path names an in-memory database, which must
+// not get a separate read pool (each pool would see its own empty database).
+func isMemoryPath(path string) bool {
+	return path == ":memory:" || strings.Contains(path, "mode=memory")
+}
+
+// reader returns the handle read-only queries should use: the concurrent
+// read pool when one exists, otherwise the writer handle.
+func (d *DB) reader() *sql.DB {
+	if d.readDB != nil {
+		return d.readDB
+	}
+	return d.db
 }
 
 func buildDSN(path string) string {
@@ -65,6 +115,17 @@ func buildDSN(path string) string {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	return "file:" + path + "?" + q.Encode()
+}
+
+// buildReadDSN builds the DSN for the read-only pool. query_only makes any
+// write attempted through it fail, so a misrouted write is an error rather
+// than a second, unserialized writer.
+func buildReadDSN(path string) string {
+	q := url.Values{}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "query_only(ON)")
+	q.Add("_pragma", "foreign_keys(ON)")
 	return "file:" + path + "?" + q.Encode()
 }
 
@@ -88,6 +149,14 @@ func (d *DB) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), closeCheckpointTimeout)
 		defer cancel()
 
+		// Close the read pool first: an open reader can hold a WAL read mark,
+		// which would stop the TRUNCATE checkpoint below from resetting the WAL.
+		if d.readDB != nil {
+			if cerr := d.readDB.Close(); cerr != nil {
+				d.closeErr = fmt.Errorf("sqlite: close read pool: %w", cerr)
+			}
+		}
+
 		// PRAGMA wal_checkpoint returns one row (busy, log pages, checkpointed
 		// pages) on a WAL database and (0, -1, -1) on a non-WAL one (":memory:"
 		// in tests), so scanning the row is valid for both.
@@ -97,7 +166,7 @@ func (d *DB) Close() error {
 			err = fmt.Errorf("checkpoint incomplete: %d WAL pages remain", logPages)
 		}
 		if err != nil {
-			d.closeErr = fmt.Errorf("sqlite: wal checkpoint: %w", err)
+			d.closeErr = errors.Join(d.closeErr, fmt.Errorf("sqlite: wal checkpoint: %w", err))
 		}
 		if cerr := d.db.Close(); cerr != nil {
 			d.closeErr = errors.Join(d.closeErr, cerr)

@@ -11,7 +11,7 @@ import (
 func (r *scanRepo) Overview(ctx context.Context, recentLimit int) (store.ScanOverview, error) {
 	// A read transaction keeps the counters and recent rows on the same
 	// snapshot even when a scan changes state between the two queries.
-	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := r.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return store.ScanOverview{}, err
 	}
