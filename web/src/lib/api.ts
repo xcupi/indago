@@ -22,16 +22,24 @@ export function getToken(): string {
 export function setToken(token: string) {
   if (token) localStorage.setItem(TOKEN_KEY, token);
   else localStorage.removeItem(TOKEN_KEY);
+  // A new token may turn a 401-failing live stream into a working one (or
+  // vice versa): reconnect with the new credentials.
+  liveEvents.reconnect();
+}
+
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { [CLIENT_HEADER]: CLIENT_VALUE };
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  return headers;
 }
 
 export async function apiResponse(
   path: string,
   init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<Response> {
-  const headers: Record<string, string> = { [CLIENT_HEADER]: CLIENT_VALUE };
+  const headers = authHeaders();
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
-  const token = getToken();
-  if (token) headers["Authorization"] = `Bearer ${token}`;
   const res = await fetch(path, {
     method: init.method ?? "GET",
     headers,
@@ -72,10 +80,159 @@ export interface AsyncState<T> {
   loading: boolean;
 }
 
-/** Read one API path, re-running on deps, on global refresh, and on an interval. */
+// --- live updates (Server-Sent Events) ---------------------------------
+//
+// One shared, reference-counted connection to GET /api/events serves every
+// polling hook on the page. It uses fetch() + ReadableStream rather than
+// EventSource so the CSRF client header and the bearer token travel as real
+// headers (EventSource cannot set headers, and the server never accepts a
+// token from the query string). The stream only says "something changed";
+// hooks re-fetch through the normal endpoints, so polling stays the source
+// of truth and the stream is purely an accelerator.
+
+const EVENTS_PATH = "/api/events";
+const SSE_RETRY_MIN_MS = 1000;
+const SSE_RETRY_MAX_MS = 30000;
+
+interface LiveSubscriber {
+  onUpdate: () => void;
+  onStatus: (connected: boolean) => void;
+}
+
+class LiveEvents {
+  private subs = new Set<LiveSubscriber>();
+  private abort: AbortController | null = null;
+  private retryTimer: number | undefined;
+  private retryMs = SSE_RETRY_MIN_MS;
+  private _connected = false;
+
+  get connected(): boolean {
+    return this._connected;
+  }
+
+  subscribe(sub: LiveSubscriber): () => void {
+    this.subs.add(sub);
+    if (this.subs.size === 1) this.start();
+    return () => {
+      this.subs.delete(sub);
+      if (this.subs.size === 0) this.stop();
+    };
+  }
+
+  /** Drop the current connection (if any) and reconnect immediately. */
+  reconnect() {
+    if (this.subs.size === 0) return;
+    this.stop();
+    this.retryMs = SSE_RETRY_MIN_MS;
+    this.start();
+  }
+
+  private setConnected(v: boolean) {
+    if (this._connected === v) return;
+    this._connected = v;
+    for (const s of [...this.subs]) s.onStatus(v);
+  }
+
+  private emitUpdate() {
+    for (const s of [...this.subs]) s.onUpdate();
+  }
+
+  private start() {
+    if (this.abort || this.subs.size === 0) return;
+    if (typeof fetch !== "function" || typeof TextDecoder === "undefined") return;
+    window.clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    const ctrl = new AbortController();
+    this.abort = ctrl;
+    void this.run(ctrl);
+  }
+
+  private stop() {
+    window.clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    const ctrl = this.abort;
+    this.abort = null;
+    ctrl?.abort();
+    this.setConnected(false);
+  }
+
+  private async run(ctrl: AbortController) {
+    try {
+      const res = await fetch(EVENTS_PATH, {
+        headers: { ...authHeaders(), Accept: "text/event-stream" },
+        cache: "no-store",
+        signal: ctrl.signal,
+      });
+      const type = res.headers.get("Content-Type") ?? "";
+      if (!res.ok || !res.body || !type.startsWith("text/event-stream")) {
+        throw new Error(`events: HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
+        let idx: number;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          this.handleBlock(block);
+        }
+      }
+      throw new Error("events: stream closed");
+    } catch {
+      if (this.abort !== ctrl) return; // stopped deliberately
+      this.abort = null;
+      this.setConnected(false);
+      this.scheduleRetry();
+    }
+  }
+
+  private handleBlock(block: string) {
+    let event = "message";
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+    }
+    if (event === "ready") {
+      this.retryMs = SSE_RETRY_MIN_MS;
+      this.setConnected(true);
+    } else if (event === "update") {
+      this.setConnected(true);
+      this.emitUpdate();
+    }
+  }
+
+  private scheduleRetry() {
+    if (this.subs.size === 0) return;
+    const delay = this.retryMs;
+    this.retryMs = Math.min(this.retryMs * 2, SSE_RETRY_MAX_MS);
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = undefined;
+      this.start();
+    }, delay);
+  }
+}
+
+const liveEvents = new LiveEvents();
+
+function isHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+/**
+ * Read one API path, re-running on deps, on global refresh, and on an interval.
+ *
+ * With pollMs > 0 the hook also subscribes to the shared live-update stream:
+ * an SSE "update" refreshes immediately, and while the stream is connected the
+ * interval backs off to a safety net (max(pollMs * 4, 15s)). Polling pauses
+ * while the tab is hidden and refreshes as soon as it is visible again.
+ */
 export function useApi<T>(path: string | null, deps: unknown[] = [], pollMs = 0): AsyncState<T> {
   const [state, setState] = useState<AsyncState<T>>({ loading: Boolean(path) });
   const [tick, setTick] = useState(0);
+  const [live, setLive] = useState(false);
 
   useEffect(() => {
     const onRefresh = () => setTick((t) => t + 1);
@@ -85,9 +242,43 @@ export function useApi<T>(path: string | null, deps: unknown[] = [], pollMs = 0)
 
   useEffect(() => {
     if (!pollMs) return;
-    const id = window.setInterval(() => setTick((t) => t + 1), pollMs);
-    return () => window.clearInterval(id);
+    setLive(liveEvents.connected);
+    return liveEvents.subscribe({
+      onUpdate: () => {
+        if (!isHidden()) setTick((t) => t + 1);
+      },
+      onStatus: setLive,
+    });
   }, [pollMs]);
+
+  useEffect(() => {
+    if (!pollMs) return;
+    const every = live ? Math.max(pollMs * 4, 15000) : pollMs;
+    let id: number | undefined;
+    const startTimer = () => {
+      if (id === undefined && !isHidden()) {
+        id = window.setInterval(() => setTick((t) => t + 1), every);
+      }
+    };
+    const stopTimer = () => {
+      if (id !== undefined) window.clearInterval(id);
+      id = undefined;
+    };
+    const onVisibility = () => {
+      if (isHidden()) {
+        stopTimer();
+      } else {
+        setTick((t) => t + 1);
+        startTimer();
+      }
+    };
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [pollMs, live]);
 
   useEffect(() => {
     if (!path) {

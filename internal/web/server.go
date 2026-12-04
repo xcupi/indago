@@ -226,6 +226,10 @@ func (s *Server) Handler() http.Handler {
 	// server was given a login function (indago serve -browser).
 	mux.HandleFunc("POST /api/auth/login", s.handleInteractiveLogin)
 
+	// Live-update stream (Server-Sent Events). A read-only change notifier;
+	// it sits under /api/ so the same guard/limiter/token middleware applies.
+	mux.HandleFunc("GET /api/events", s.handleEvents)
+
 	mux.HandleFunc("GET /api/dashboard/scans", s.handleDashboardScans)
 	mux.HandleFunc("GET /api/scans", s.handleListScans)
 	mux.HandleFunc("POST /api/scans", s.handleCreateScan)
