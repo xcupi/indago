@@ -469,6 +469,30 @@ func TestNoSQLiOperatorProbesAreIndependent(t *testing.T) {
 	}
 }
 
+// The keyed-bracket negative control must stay a pure selection probe: $eq
+// against the absent value is the one operator a real document database MUST
+// answer with "no match", and the JSON form carries exactly that one key so no
+// second, non-read-only operator can ride along.
+func TestNoSQLiKeyedControlIsStrictEqualityOnly(t *testing.T) {
+	const absent = "indago_absent_q_abc123"
+	q := nosqliKeyedControlProbe("q", absent)
+	if q.Kind != "control-keyed" || q.Operator || q.Key != "q[$eq]" || q.Value != absent {
+		t.Fatalf("query keyed control = %+v", q)
+	}
+
+	j := nosqliJSONKeyedControlProbe("q", absent)
+	if j.Kind != "control-keyed" || j.Operator || j.Key != "q" || !json.Valid(j.JSONBody) {
+		t.Fatalf("json keyed control = %+v", j)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(j.JSONBody, &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 1 || body["$eq"] != absent {
+		t.Fatalf("json keyed control body = %v, want exactly {$eq: absent}", body)
+	}
+}
+
 // --- enqueue ---------------------------------------------------------------
 
 func TestEnqueueNoSQLiProbesRespectsEnableNoSQLi(t *testing.T) {
