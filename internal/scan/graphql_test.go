@@ -69,8 +69,6 @@ func exposedGraphQLHandler(rec *graphQLRecorder) http.HandlerFunc {
 		}
 		bulk := strings.HasPrefix(strings.TrimSpace(record.body), "[")
 		switch {
-		case r.Method == http.MethodGet && strings.Contains(q, "__typename"):
-			io.WriteString(w, `{"data":{"__typename":"Query"}}`)
 		case strings.Contains(q, "__schema") && strings.Contains(q, "types"):
 			io.WriteString(w, `{"data":{"__schema":{"types":[{"name":"Query"},{"name":"User"},{"name":"Mutation"}]}}}`)
 		case strings.Contains(q, "a:__typename"):
@@ -79,6 +77,35 @@ func exposedGraphQLHandler(rec *graphQLRecorder) http.HandlerFunc {
 			io.WriteString(w, `[{"data":{"__typename":"Query"}},{"data":{"__typename":"Query"}}]`)
 		case strings.Contains(q, "queryTypee"):
 			io.WriteString(w, `{"errors":[{"message":"Cannot query field \"queryTypee\" on type \"__Schema\". Did you mean \"queryType\"?","stack":"Error: ...\n    at GraphQL.validate (/app/node_modules/graphql/validation/validate.js:1:2)"}]}`)
+		case strings.Contains(q, "__typename"):
+			io.WriteString(w, `{"data":{"__typename":"Query"}}`)
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"errors":[{"message":"unknown operation"}]}`)
+		}
+	}
+}
+
+// graphQLAliasRejectingHandler is a GET-capable GraphQL server that refuses
+// multi-alias operations. It exists to prove the default pass records ONLY the
+// POST-only array batch as skipped, not the checks that ran over GET.
+func graphQLAliasRejectingHandler(rec *graphQLRecorder) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		record := recordGraphQLRequest(r)
+		rec.add(record)
+		w.Header().Set("Content-Type", "application/json")
+		q := record.queryParam
+		if q == "" {
+			q = jsonQueryField(record.body)
+		}
+		switch {
+		case strings.Contains(q, "a:__typename"):
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"errors":[{"message":"Too many fields in one operation"}]}`)
+		case strings.Contains(q, "__schema") && strings.Contains(q, "types"):
+			io.WriteString(w, `{"data":{"__schema":{"types":[{"name":"Query"},{"name":"User"}]}}}`)
+		case strings.Contains(q, "queryTypee"):
+			io.WriteString(w, `{"errors":[{"message":"Cannot query field \"queryTypee\" on type \"__Schema\". Did you mean \"queryType\"?"}]}`)
 		case strings.Contains(q, "__typename"):
 			io.WriteString(w, `{"data":{"__typename":"Query"}}`)
 		default:
@@ -223,10 +250,13 @@ func TestGraphQLDetectsIntrospectionBatchingVerboseErrorsAndGETQueries(t *testin
 	}
 }
 
-// Without AllowStateChanging, the engine must use GET for the baseline and keep
-// the GET-based exposure check. This is the method-recording test for the
-// default path: every request the fake endpoint sees is a GET.
-func TestGraphQLDefaultSendsOnlyGETAndKeepsGETCheck(t *testing.T) {
+// The default (non-destructive) pass must not lose exposure coverage merely
+// because POST is off. The GET baseline already proved the endpoint executes
+// queries supplied in the URL query string, so introspection, alias batching
+// and verbose-error probing all run as read-only GETs. This is the
+// method-recording test for that path: every request the fake endpoint sees is
+// a bodyless GET, and all four checks confirm without a single POST.
+func TestGraphQLDefaultConfirmsAllChecksOverGETOnly(t *testing.T) {
 	rec := &graphQLRecorder{}
 	srv := httptest.NewServer(exposedGraphQLHandler(rec))
 	defer srv.Close()
@@ -239,15 +269,30 @@ func TestGraphQLDefaultSendsOnlyGETAndKeepsGETCheck(t *testing.T) {
 	}
 
 	reqs := rec.all()
-	if len(reqs) != 2 {
-		t.Fatalf("probes = %d (%+v), want 2 GETs (baseline + GET check)", len(reqs), reqs)
+	if len(reqs) != 5 {
+		t.Fatalf("probes = %d (%+v), want 5 GETs (baseline, introspection, alias batch, verbose, get)", len(reqs), reqs)
 	}
+	sent := map[string]bool{}
 	for _, r := range reqs {
 		if r.method != http.MethodGet {
 			t.Fatalf("default GraphQL pass sent %s (%+v), want GET only", r.method, r)
 		}
 		if r.body != "" || r.contentType != "" {
 			t.Fatalf("GET probe carried a body/content type: %+v", r)
+		}
+		if strings.Contains(strings.ToLower(r.queryParam), "mutation") {
+			t.Fatalf("GET probe carried a mutation document: %q", r.queryParam)
+		}
+		sent[r.queryParam] = true
+	}
+	for _, want := range []string{
+		graphQLTypenameQuery,
+		graphQLIntrospectionQuery,
+		graphQLAliasBatchQuery,
+		graphQLVerboseErrorQuery,
+	} {
+		if !sent[want] {
+			t.Fatalf("probe %q was never sent over GET; sent %v", want, sent)
 		}
 	}
 
@@ -265,47 +310,97 @@ func TestGraphQLDefaultSendsOnlyGETAndKeepsGETCheck(t *testing.T) {
 	if d.BaselineMethod != string(domain.MethodGET) {
 		t.Fatalf("baseline method = %q, want GET", d.BaselineMethod)
 	}
-	if !d.POSTChecksSkipped {
-		t.Fatal("POST checks were not marked skipped without AllowStateChanging")
+	if d.POSTChecksSkipped {
+		t.Fatalf("POST checks were marked skipped although every check ran over GET: %v", d.SkippedChecks)
 	}
-	if len(d.SkippedChecks) != 3 {
-		t.Fatalf("skipped checks = %v, want introspection/batching/verbose_errors", d.SkippedChecks)
+	if len(d.SkippedChecks) != 0 {
+		t.Fatalf("skipped checks = %v, want none: all four ran over GET", d.SkippedChecks)
 	}
-	if len(d.ConfirmedChecks) != 1 || d.ConfirmedChecks[0] != graphQLCheckGETQueries {
-		t.Fatalf("confirmed checks = %v, want only %s", d.ConfirmedChecks, graphQLCheckGETQueries)
+	if len(d.ConfirmedChecks) != 4 {
+		t.Fatalf("confirmed checks = %v, want all four over GET", d.ConfirmedChecks)
 	}
-	if !strings.Contains(d.Reason, "AllowStateChanging") {
-		t.Fatalf("detail reason does not explain the skipped POST checks: %q", d.Reason)
-	}
-	if !strings.Contains(tc.Note, "POST-only checks skipped") {
-		t.Fatalf("test-case note does not explain the skipped POST checks: %q", tc.Note)
-	}
-	skipped := map[string]bool{}
 	for _, c := range d.Checks {
-		if c.Skipped {
-			skipped[c.Name] = true
+		if !c.Confirmed || c.Skipped {
+			t.Fatalf("check %+v, want confirmed and not skipped", c)
+		}
+		if len(c.Evidence) == 0 {
+			t.Fatalf("check %q carries no evidence", c.Name)
 		}
 	}
-	for _, name := range []string{graphQLCheckIntrospection, graphQLCheckBatching, graphQLCheckVerboseErrors} {
-		if !skipped[name] {
-			t.Fatalf("check %q is not marked skipped: %+v", name, d.Checks)
-		}
+	if strings.Contains(d.Reason, "AllowStateChanging") {
+		t.Fatalf("detail reason still claims POST checks were skipped: %q", d.Reason)
+	}
+	if strings.Contains(tc.Note, "skipped") {
+		t.Fatalf("test-case note still claims POST checks were skipped: %q", tc.Note)
 	}
 	findings := graphQLFindings(t, env)
-	if len(findings) != 1 || findings[0].Title != "GraphQL endpoint accepts GET-based queries" {
-		t.Fatalf("findings = %+v, want only the GET-based-query finding", findings)
+	if len(findings) != len(d.ConfirmedChecks) {
+		t.Fatalf("findings = %d, want one per confirmed check (%d)", len(findings), len(d.ConfirmedChecks))
+	}
+}
+
+// When the GET alias probe does not confirm, the ONLY thing skipped is the
+// POST-only JSON-array batch. The coverage caveat must name that sub-probe and
+// must not claim the other checks were skipped — they ran and confirmed.
+func TestGraphQLDefaultRecordsOnlyPOSTOnlySubProbeAsSkipped(t *testing.T) {
+	rec := &graphQLRecorder{}
+	srv := httptest.NewServer(graphQLAliasRejectingHandler(rec))
+	defer srv.Close()
+
+	env := newScanEnv(t)
+	ep := env.endpoint(srv.URL+"/graphql", domain.MethodGET)
+	ex := newGraphQLExecutor(env.st, scopedClient(t, openScope()), env.ev, ExecutorConfig{}, execLog(), nil)
+	if err := ex.Handle(context.Background(), graphQLTestJob(env, ep)); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	for _, r := range rec.all() {
+		if r.method != http.MethodGet {
+			t.Fatalf("default GraphQL pass sent %s, want GET only", r.method)
+		}
+	}
+
+	d := decodeGraphQLDetail(t, env.only())
+	if !d.POSTChecksSkipped {
+		t.Fatal("the POST-only array batch was not recorded as skipped")
+	}
+	if len(d.SkippedChecks) != 1 || d.SkippedChecks[0] != graphQLSubProbeArrayBatching {
+		t.Fatalf("skipped checks = %v, want only %s", d.SkippedChecks, graphQLSubProbeArrayBatching)
+	}
+	wantConfirmed := map[string]bool{
+		graphQLCheckIntrospection: true,
+		graphQLCheckVerboseErrors: true,
+		graphQLCheckGETQueries:    true,
+	}
+	if len(d.ConfirmedChecks) != len(wantConfirmed) {
+		t.Fatalf("confirmed checks = %v, want introspection/verbose_errors/get_queries", d.ConfirmedChecks)
+	}
+	for _, name := range d.ConfirmedChecks {
+		if !wantConfirmed[name] {
+			t.Fatalf("unexpected confirmed check %q", name)
+		}
+	}
+	for _, name := range []string{graphQLCheckIntrospection, graphQLCheckVerboseErrors, graphQLCheckGETQueries} {
+		if !strings.Contains(d.Reason, name) {
+			t.Fatalf("detail reason %q omits confirmed check %q", d.Reason, name)
+		}
+	}
+	if strings.Contains(d.Reason, graphQLCheckIntrospection+", "+graphQLCheckBatching) ||
+		strings.Contains(d.Reason, graphQLCheckBatching+",") {
+		t.Fatalf("detail reason claims batching confirmed: %q", d.Reason)
+	}
+	if !strings.Contains(d.Reason, graphQLSubProbeArrayBatching) {
+		t.Fatalf("detail reason does not name the skipped sub-probe: %q", d.Reason)
 	}
 }
 
 // A POST-accepting server must not tempt the default path into a fallback: if
-// GET is refused, the baseline is skipped rather than retried as POST.
+// GET is refused, the baseline is skipped rather than retried as POST. This is
+// the POST-only-server half of the non-destructive contract — zero POST
+// requests leave the engine, and the skip is recorded, not "recovered".
 func TestGraphQLDefaultDoesNotFallBackToPOST(t *testing.T) {
-	var mu sync.Mutex
-	var methods []string
+	rec := &graphQLRecorder{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		methods = append(methods, r.Method)
-		mu.Unlock()
+		rec.add(recordGraphQLRequest(r))
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -323,16 +418,17 @@ func TestGraphQLDefaultDoesNotFallBackToPOST(t *testing.T) {
 		t.Fatalf("handle: %v", err)
 	}
 
-	mu.Lock()
-	got := append([]string(nil), methods...)
-	mu.Unlock()
-	for _, m := range got {
-		if m != http.MethodGet {
-			t.Fatalf("default path fell back to %s; methods=%v", m, got)
+	reqs := rec.all()
+	for _, r := range reqs {
+		if r.method != http.MethodGet {
+			t.Fatalf("default path fell back to %s; requests=%+v", r.method, reqs)
+		}
+		if r.body != "" || r.contentType != "" {
+			t.Fatalf("GET probe carried a body/content type: %+v", r)
 		}
 	}
-	if len(got) != 1 {
-		t.Fatalf("methods = %v, want exactly one GET baseline", got)
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d (%+v), want exactly one GET baseline", len(reqs), reqs)
 	}
 	tc := env.only()
 	if tc.Status != domain.TestCaseSkipped {

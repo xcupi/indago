@@ -54,6 +54,7 @@ type gqlTypeRef struct {
 }
 
 type gqlOperation struct {
+	Kind  string
 	Group string
 	Query string
 	Vars  map[string]string
@@ -62,6 +63,13 @@ type gqlOperation struct {
 // introspectGraphQLEndpoints runs GraphQL schema introspection against every
 // known GraphQL endpoint in scope and registers each Query/Mutation operation
 // with arguments as a POST JSON FormGroup so injection engines test variables.
+//
+// A sink that refuses POST (read-only mode) gets the same introspection
+// document as a single GET instead: GraphQL over GET is a legal read-only
+// transport, so schema discovery does not have to be sacrificed. The GET
+// fallback may only register Query operations — turning a Mutation operation
+// into a "read-only" GET target would violate the guard that forced the
+// fallback in the first place.
 func (s *wellKnownSource) introspectGraphQLEndpoints(ctx context.Context, in Input, sink Sink, seen map[string]bool) error {
 	var candidates []string
 	if l, ok := sink.(endpointLookup); ok {
@@ -91,35 +99,44 @@ func (s *wellKnownSource) introspectGraphQLEndpoints(ctx context.Context, in Inp
 		if !in.Scope.Permits(info.Canonical).Allowed {
 			continue
 		}
-		if !allowFetch(sink, info.Canonical, domain.SourceWellKnown, domain.MethodPOST) {
-			continue
+		// POST is the richer transport (variables travel as a JSON body), but
+		// it is not the only read-only one. A read-only sink vetoes POST, so
+		// fall back to GET rather than dropping schema discovery entirely.
+		method := domain.MethodPOST
+		if !allowFetch(sink, info.Canonical, domain.SourceWellKnown, method) {
+			method = domain.MethodGET
+			if !allowFetch(sink, info.Canonical, domain.SourceWellKnown, method) {
+				continue
+			}
 		}
 		seen["gql-introspect:"+info.Canonical] = true
 
 		if err := in.wait(ctx); err != nil {
 			return err
 		}
-		body, err := json.Marshal(map[string]string{"query": graphQLIntrospectionQuery})
+		req, err := graphQLIntrospectionRequest(info.Canonical, method)
 		if err != nil {
 			continue
 		}
-		resp, err := s.engine.Do(ctx, &httpengine.Request{
-			Method:      "POST",
-			URL:         info.Canonical,
-			ContentType: "application/json",
-			Body:        body,
-		})
+		resp, err := s.engine.Do(ctx, req)
 		if err != nil || resp == nil || resp.Status < 200 || resp.Status >= 400 || len(resp.Body) == 0 {
 			continue
 		}
 		ops := parseGraphQLIntrospectionOps(resp.Body)
+		location := domain.LocationJSON
+		contentType := "application/json"
+		if method == domain.MethodGET {
+			ops = graphQLQueryOpsOnly(ops)
+			location = domain.LocationQuery
+			contentType = ""
+		}
 		if len(ops) == 0 {
 			continue
 		}
 		if _, err := sink.AddEndpoint(ctx, EndpointCandidate{
 			URL:         info.Canonical,
-			Method:      domain.MethodPOST,
-			ContentType: "application/json",
+			Method:      method,
+			ContentType: contentType,
 			Source:      domain.SourceWellKnown,
 		}); err != nil {
 			return err
@@ -127,14 +144,20 @@ func (s *wellKnownSource) introspectGraphQLEndpoints(ctx context.Context, in Inp
 		for _, op := range ops {
 			if err := sink.AddParameter(ctx, ParamCandidate{
 				EndpointURL:    info.Canonical,
-				EndpointMethod: domain.MethodPOST,
+				EndpointMethod: method,
 				Name:           "query",
-				Location:       domain.LocationJSON,
+				Location:       location,
 				Example:        op.Query,
 				FormGroup:      op.Group,
 				Source:         domain.SourceWellKnown,
 			}); err != nil {
 				return err
+			}
+			if method == domain.MethodGET {
+				// GET carries no JSON body; the generated variables belong to
+				// a "variables" query parameter this pipeline does not model,
+				// so do not register parameters the executor cannot fill.
+				continue
 			}
 			for argName, argVal := range op.Vars {
 				if err := sink.AddParameter(ctx, ParamCandidate{
@@ -152,6 +175,45 @@ func (s *wellKnownSource) introspectGraphQLEndpoints(ctx context.Context, in Inp
 		}
 	}
 	return nil
+}
+
+// graphQLIntrospectionRequest builds the single introspection request for one
+// transport. POST carries {"query": ...} as a JSON body; GET carries the same
+// document as ?query=... and sends no body at all.
+func graphQLIntrospectionRequest(endpoint string, method domain.HTTPMethod) (*httpengine.Request, error) {
+	if method == domain.MethodGET {
+		u, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, err
+		}
+		q := u.Query()
+		q.Set("query", graphQLIntrospectionQuery)
+		u.RawQuery = q.Encode()
+		return httpengine.GET(u.String()), nil
+	}
+	body, err := json.Marshal(map[string]string{"query": graphQLIntrospectionQuery})
+	if err != nil {
+		return nil, err
+	}
+	return &httpengine.Request{
+		Method:      "POST",
+		URL:         endpoint,
+		ContentType: "application/json",
+		Body:        body,
+	}, nil
+}
+
+// graphQLQueryOpsOnly keeps root Query operations and drops everything else.
+// It is the read-only gate for the GET introspection fallback: a Mutation must
+// never be proposed as a GET target.
+func graphQLQueryOpsOnly(ops []gqlOperation) []gqlOperation {
+	out := make([]gqlOperation, 0, len(ops))
+	for _, op := range ops {
+		if op.Kind == "query" {
+			out = append(out, op)
+		}
+	}
+	return out
 }
 
 func parseGraphQLIntrospectionOps(raw []byte) []gqlOperation {
@@ -214,6 +276,7 @@ func parseGraphQLIntrospectionOps(raw []byte) []gqlOperation {
 				sel,
 			)
 			ops = append(ops, gqlOperation{
+				Kind:  root.kind,
 				Group: "gql:" + root.kind + ":" + field.Name,
 				Query: queryStr,
 				Vars:  vars,
