@@ -198,6 +198,8 @@ func cmdServe(args []string) error {
 	chromium := fs.String("chromium", "", "Chromium executable for -browser (default: $INDAGO_CHROMIUM_PATH or the Playwright cache)")
 	browserNoSandbox := fs.Bool("browser-no-sandbox", false,
 		"launch -browser Chromium WITHOUT its process sandbox (--no-sandbox). The sandbox is ON by default; use only when the host cannot provide it (e.g. an unprivileged container). Lowers isolation from hostile pages")
+	browserPool := fs.Int("browser-pool", 0,
+		"number of pooled Chromium instances for -browser (default 2, max 8)")
 	allowRemote := fs.Bool("allow-remote", false,
 		"allow binding a non-loopback address; requires an API token (-api-token or INDAGO_API_TOKEN) and -tls-cert/-tls-key (see docs/deployment.md)")
 	tlsCert := fs.String("tls-cert", "", "PEM certificate file: serve HTTPS (a path, not the certificate value)")
@@ -248,7 +250,7 @@ func cmdServe(args []string) error {
 		}
 	} else {
 		var err error
-		if browserCfg, err = browserConfigFromFlags(*useBrowser, *browserNoSandbox, *chromium); err != nil {
+		if browserCfg, err = browserConfigFromFlags(*useBrowser, *browserNoSandbox, *chromium, *browserPool); err != nil {
 			return err
 		}
 		if oastCfg, wantOAST, err = oastConfigFromFlags(*oastAddr, *oastPublicURL, *oastAllowExternalBind); err != nil {
