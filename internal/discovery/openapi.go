@@ -343,7 +343,7 @@ func buildOpenAPIEndpoints(doc []byte, refURL *url.URL, scope domain.Scope) ([]o
 	if err := specUsable(spec); err != nil {
 		return nil, err
 	}
-	base := specBaseURL(&spec, refURL)
+	base := specBaseURL(&spec, refURL, scope)
 	if base == nil {
 		return nil, fmt.Errorf("openapi: cannot resolve a base URL (no servers, host or reference URL)")
 	}
@@ -483,17 +483,62 @@ func yamlToJSONCompatible(v any) any {
 // `servers` (a URL that may be relative, and may carry {variables}); Swagger 2
 // names it in scheme/host/basePath. A document that declares neither resolves
 // against the URL it was read from.
-func specBaseURL(spec *openAPIDocument, refURL *url.URL) *url.URL {
+//
+// scope decides which declaration is usable, because a document often lists
+// several deployments (production, staging, a developer's localhost) and the
+// only one this scan may test is the one the operator put in scope:
+//
+//   - the FIRST declared server the scope permits wins, not blindly the first
+//     one written down (a spec listing [localhost, staging] must resolve to
+//     staging when only staging is in scope);
+//   - when no declared server is in scope but the first names a
+//     loopback/placeholder host — the `http://localhost:5000` a spec generated
+//     on a developer machine carries — it is rebased onto refURL, the in-scope
+//     deployment the document was actually read from, keeping its path prefix;
+//   - a first server naming a real external host is returned unchanged, so the
+//     per-endpoint scope check drops it: discovery never rewrites an unproven
+//     host into a target, fail closed.
+func specBaseURL(spec *openAPIDocument, refURL *url.URL, scope domain.Scope) *url.URL {
 	if len(spec.Servers) > 0 {
-		if srv := expandServerURL(spec.Servers[0].URL, spec.Servers[0].Variables); srv != "" {
-			if u, err := url.Parse(srv); err == nil {
-				switch {
-				case u.IsAbs() && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "":
+		declared := make([]*url.URL, 0, len(spec.Servers))
+		for _, srv := range spec.Servers {
+			srvURL := expandServerURL(srv.URL, srv.Variables)
+			if srvURL == "" {
+				continue
+			}
+			u, err := url.Parse(srvURL)
+			if err != nil {
+				continue
+			}
+			switch {
+			case u.IsAbs() && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "":
+				declared = append(declared, u)
+			case refURL != nil:
+				declared = append(declared, refURL.ResolveReference(u))
+			}
+		}
+		if len(declared) > 0 {
+			// Prefer a declared server the scan is actually authorized to
+			// test; a document's first entry is often not the deployment
+			// under test.
+			for _, u := range declared {
+				if scope.Permits(u.String()).Allowed {
 					return u
-				case refURL != nil:
-					return refURL.ResolveReference(u)
 				}
 			}
+			first := declared[0]
+			if refURL != nil && isLoopbackOrPlaceholderHost(first.Hostname()) && scope.Permits(refURL.String()).Allowed {
+				// The spec describes a local development server, but the
+				// document was read from (or supplied alongside) an in-scope
+				// deployment. Same API, real host: keep the declared path
+				// prefix, swap the origin.
+				return &url.URL{
+					Scheme: refURL.Scheme,
+					Host:   refURL.Host,
+					Path:   strings.TrimRight(first.Path, "/"),
+				}
+			}
+			return first
 		}
 	}
 	if spec.Swagger != "" || spec.Host != "" || spec.BasePath != "" {
@@ -510,8 +555,21 @@ func specBaseURL(spec *openAPIDocument, refURL *url.URL) *url.URL {
 				break
 			}
 		}
-		host := spec.Host
-		if host == "" && refURL != nil {
+		if spec.Host != "" {
+			base := &url.URL{Scheme: scheme, Host: spec.Host, Path: strings.TrimRight(spec.BasePath, "/")}
+			if scope.Permits(base.String()).Allowed {
+				return base
+			}
+			if refURL != nil && isLoopbackOrPlaceholderHost(base.Hostname()) && scope.Permits(refURL.String()).Allowed {
+				// Same placeholder rule as OpenAPI 3 servers: a Swagger
+				// document generated against localhost describes the API the
+				// in-scope target actually serves.
+				return &url.URL{Scheme: refURL.Scheme, Host: refURL.Host, Path: strings.TrimRight(spec.BasePath, "/")}
+			}
+			return base
+		}
+		host := ""
+		if refURL != nil {
 			host = refURL.Host
 		}
 		if host != "" {
@@ -522,6 +580,31 @@ func specBaseURL(spec *openAPIDocument, refURL *url.URL) *url.URL {
 		return &url.URL{Scheme: refURL.Scheme, Host: refURL.Host}
 	}
 	return nil
+}
+
+// isLoopbackOrPlaceholderHost reports whether hostname is a placeholder a spec
+// carries when it was generated against a developer machine rather than the
+// deployment under test: localhost, its IPv4/IPv6 loopback forms, the
+// unspecified address, or any "*.localhost" name. Only these are ever rebased
+// onto the reference URL; a real external hostname is never substituted.
+//
+// hostname is normally url.URL.Hostname() (already lowercase and port-free),
+// but a raw host with a port or IPv6 brackets is accepted too.
+func isLoopbackOrPlaceholderHost(hostname string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostname))
+	if strings.HasPrefix(h, "[") {
+		if end := strings.Index(h, "]"); end > 0 {
+			h = h[1:end]
+		}
+	} else if i := strings.LastIndex(h, ":"); i >= 0 && !strings.Contains(h[:i], ":") {
+		h = h[:i] // strip a trailing :port from a non-IPv6 host
+	}
+	h = strings.TrimSuffix(h, ".")
+	switch h {
+	case "localhost", "127.0.0.1", "0.0.0.0", "::1":
+		return true
+	}
+	return strings.HasSuffix(h, ".localhost")
 }
 
 // expandServerURL substitutes a server URL's {variables} with their declared

@@ -265,6 +265,189 @@ func TestOpenAPIDropsOutOfScopeEndpoints(t *testing.T) {
 	}
 }
 
+// A document may list several deployments (local development, staging,
+// production); the one the scan is authorized to test is not necessarily the
+// first one written down. The first server the scope permits wins.
+func TestOpenAPIV3PicksInScopeServerFromMultipleServers(t *testing.T) {
+	const spec = `{
+	  "openapi": "3.0.3",
+	  "servers": [
+	    {"url": "http://localhost:5000"},
+	    {"url": "https://staging.example.test/v1"}
+	  ],
+	  "paths": {"/users": {"get": {}}}
+	}`
+
+	src := discovery.NewOpenAPISource(nil)
+	sink := runOpenAPISpec(t, src, discovery.Input{
+		SeedURLs:        []string{"https://staging.example.test/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"staging.example.test"}},
+		OpenAPISpecJSON: spec,
+	})
+	if _, ok := specEndpoints(sink)["GET https://staging.example.test/v1/users"]; !ok {
+		t.Fatalf("in-scope server not selected from servers[]; got %v", sink.endpointURLs())
+	}
+	for _, u := range sink.endpointURLs() {
+		if strings.Contains(u, "localhost") {
+			t.Fatalf("out-of-scope localhost server was registered: %s", u)
+		}
+	}
+
+	// Position is irrelevant: a real external host listed first is skipped for
+	// the later in-scope server exactly the same way.
+	const reordered = `{
+	  "openapi": "3.0.3",
+	  "servers": [
+	    {"url": "https://api.example.test"},
+	    {"url": "https://staging.example.test/v1"}
+	  ],
+	  "paths": {"/users": {"get": {}}}
+	}`
+	sink = runOpenAPISpec(t, src, discovery.Input{
+		SeedURLs:        []string{"https://staging.example.test/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"staging.example.test"}},
+		OpenAPISpecJSON: reordered,
+	})
+	if got := sink.endpointURLs(); len(got) != 1 || got[0] != "https://staging.example.test/v1/users" {
+		t.Fatalf("later in-scope server not selected; got %v", got)
+	}
+}
+
+// The live VAmPI shape: an OpenAPI 3 YAML document whose only declared server
+// is the developer's localhost, served by (or supplied alongside) an in-scope
+// deployment. The declared API is the API that deployment serves, so the base
+// is rebased onto the reference URL instead of dropping every endpoint.
+func TestOpenAPIV3YAMLRebasesLocalhostPlaceholderToTarget(t *testing.T) {
+	const spec = `
+openapi: 3.0.1
+info:
+  title: VAmPI
+  version: 1.0.0
+servers:
+  - url: http://localhost:5000
+paths:
+  /users/v1:
+    get:
+      responses:
+        200:
+          description: ok
+  /books/v1:
+    get:
+      responses:
+        200:
+          description: ok
+  /createdb:
+    get:
+      responses:
+        200:
+          description: ok
+`
+	const target = "192.168.103.20:5005"
+
+	src := discovery.NewOpenAPISource(nil)
+	sink := runOpenAPISpec(t, src, discovery.Input{
+		SeedURLs:        []string{"http://" + target + "/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"192.168.103.20"}},
+		OpenAPISpecJSON: spec,
+	})
+	eps := specEndpoints(sink)
+	for _, path := range []string{"/users/v1", "/books/v1", "/createdb"} {
+		if _, ok := eps["GET http://"+target+path]; !ok {
+			t.Fatalf("%s not rebased onto the in-scope target; got %v", path, sink.endpointURLs())
+		}
+	}
+	for _, u := range sink.endpointURLs() {
+		if strings.Contains(u, "localhost") {
+			t.Fatalf("placeholder host leaked into a registered URL: %s", u)
+		}
+	}
+
+	// A declared API path prefix survives the rebase: only the origin is
+	// replaced, never the documented prefix.
+	const prefixed = `
+openapi: 3.0.1
+servers:
+  - url: http://localhost:5000/api/v1
+paths:
+  /users/v1:
+    get:
+      responses:
+        200:
+          description: ok
+`
+	sink = runOpenAPISpec(t, src, discovery.Input{
+		SeedURLs:        []string{"http://" + target + "/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"192.168.103.20"}},
+		OpenAPISpecJSON: prefixed,
+	})
+	if _, ok := specEndpoints(sink)["GET http://"+target+"/api/v1/users/v1"]; !ok {
+		t.Fatalf("rebased base lost the declared /api/v1 prefix; got %v", sink.endpointURLs())
+	}
+}
+
+// Fail closed: rebasing applies ONLY to loopback/placeholder hosts. A spec
+// naming a real external host outside scope contributes nothing, even though an
+// in-scope target is available — discovery never rewrites an unproven host into
+// a target.
+func TestOpenAPIV3DoesNotRebaseRealExternalHost(t *testing.T) {
+	const spec = `{
+	  "openapi": "3.0.0",
+	  "servers": [{"url": "https://other-corp.example"}],
+	  "paths": {"/admin": {"get": {}}, "/internal": {"get": {}}}
+	}`
+	sink := runOpenAPISpec(t, discovery.NewOpenAPISource(nil), discovery.Input{
+		SeedURLs:        []string{"https://target.example/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"target.example"}},
+		OpenAPISpecJSON: spec,
+	})
+	if got := sink.endpointURLs(); len(got) != 0 {
+		t.Fatalf("spec naming an out-of-scope external host registered endpoints: %v", got)
+	}
+}
+
+// Swagger 2.0 has the same placeholder problem: a document generated against
+// localhost names it in `host`. When that host is not in scope but the
+// reference URL is, the target origin replaces it and basePath is kept.
+func TestSwagger2RebasesLocalhostPlaceholderToTarget(t *testing.T) {
+	const spec = `{
+	  "swagger": "2.0",
+	  "host": "localhost:5000",
+	  "basePath": "/v2",
+	  "schemes": ["http"],
+	  "paths": {"/widgets": {"get": {}}}
+	}`
+	const target = "192.168.103.20:5005"
+
+	sink := runOpenAPISpec(t, discovery.NewOpenAPISource(nil), discovery.Input{
+		SeedURLs:        []string{"http://" + target + "/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"192.168.103.20"}},
+		OpenAPISpecJSON: spec,
+	})
+	if _, ok := specEndpoints(sink)["GET http://"+target+"/v2/widgets"]; !ok {
+		t.Fatalf("swagger localhost host not rebased onto the target; got %v", sink.endpointURLs())
+	}
+}
+
+// The Swagger side of the same fail-closed rule: a real external host is never
+// substituted, so its endpoints are all dropped.
+func TestSwagger2DoesNotRebaseRealExternalHost(t *testing.T) {
+	const spec = `{
+	  "swagger": "2.0",
+	  "host": "other-corp.example",
+	  "basePath": "/v2",
+	  "schemes": ["https"],
+	  "paths": {"/widgets": {"get": {}}}
+	}`
+	sink := runOpenAPISpec(t, discovery.NewOpenAPISource(nil), discovery.Input{
+		SeedURLs:        []string{"https://target.example/"},
+		Scope:           domain.Scope{IncludeHosts: []string{"target.example"}},
+		OpenAPISpecJSON: spec,
+	})
+	if got := sink.endpointURLs(); len(got) != 0 {
+		t.Fatalf("swagger spec naming an out-of-scope external host registered endpoints: %v", got)
+	}
+}
+
 // A document that is not JSON at all is an error (the operator supplied
 // something broken and must hear about it), never a silent empty scan.
 func TestOpenAPIInvalidJSONIsAnError(t *testing.T) {
