@@ -511,6 +511,13 @@ func (e *verifyExecutor) run(ctx context.Context, job *domain.TestJob, tc *domai
 // is XSS-only by construction; a JobTest is only cancelled when its payload is a
 // non-combined candidate for this injection point, so IDOR, access-control,
 // disclosure and DOM-XSS work is never collateral. Returns the number cancelled.
+//
+// A cancelled JobVerify deliberately leaves its Finding at VerdictPending: this
+// point is already settled by the Confirmed candidate, but a different context
+// at the same point could still be verified by an in-flight job, so the final
+// verdict is not this function's call. When the scan itself completes without
+// that happening, finalizePendingFindingsOnComplete (controller.go) records
+// those leftovers as VerdictInconclusive — see its doc comment.
 func (e *verifyExecutor) suppressQueued(ctx context.Context, scanID, paramID domain.ID) int {
 	if e.queue == nil || paramID.Empty() {
 		return 0

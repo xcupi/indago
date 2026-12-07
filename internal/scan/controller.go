@@ -1689,6 +1689,96 @@ func minBrowserWorkers(configured int) int {
 	return configured
 }
 
+// pendingVerificationFinalNote is appended to the Summary of a Finding that is
+// still VerdictPending when its scan reaches ScanCompleted. It is a fixed
+// sentence — no timestamps, no per-finding values — so finalization is
+// idempotent: appendSummaryNote never appends it twice.
+const pendingVerificationFinalNote = "browser verification did not complete before the scan finished " +
+	"(superseded by another confirmed candidate at the same injection point, or canceled/unavailable), " +
+	"so this candidate is recorded as inconclusive"
+
+// finalizePendingFindingsOnComplete resolves every Finding a scan leaves at
+// VerdictPending when that scan transitions to ScanCompleted.
+//
+// A reflected candidate is Pending between the moment it reflects and the
+// moment browser verification decides it. Verification is deliberately
+// suppressed for an injection point once another candidate there is confirmed
+// (verifyExecutor.suppressQueued in verify.go), and it can also be canceled or
+// never run because the scan stopped first. Both paths leave the other
+// context's Finding Pending with no job left that could ever settle it, so a
+// completed scan would report a verdict that is not final (observed live on
+// Mutillidae II: two reflected_xss findings stuck at "pending" forever).
+//
+// Recording Inconclusive here is honest, not a guess: the candidate was never
+// verified, which is exactly what Inconclusive means. Findings already at
+// Confirmed, Rejected or Inconclusive are settled and left untouched. The note
+// append is idempotent, so a retried completion write cannot duplicate it.
+//
+// Best-effort: failures are logged and the completion write still proceeds. A
+// Finding that cannot be updated keeps its Pending verdict — it is never
+// dropped or invented.
+func finalizePendingFindingsOnComplete(ctx context.Context, st store.Store, scanID domain.ID, log *slog.Logger) {
+	if st == nil || scanID.Empty() {
+		return
+	}
+	findings, err := st.Findings().ListByScan(ctx, scanID)
+	if err != nil {
+		if log != nil {
+			log.Warn("finalize pending findings: list findings", "scan", scanID, "err", err)
+		}
+		return
+	}
+	finalized := 0
+	for _, f := range findings {
+		if f == nil || f.Verdict != domain.VerdictPending {
+			continue
+		}
+		// Re-read immediately before writing. Verification settles a finding
+		// through its own locked read-modify-write (correlateVerification), and
+		// a handler that outlived the worker pool's shutdown window could have
+		// unioned fresh evidence into this row since the listing above; basing
+		// the update on the freshest copy keeps that evidence instead of
+		// restoring a stale snapshot. If the finding was settled meanwhile, the
+		// re-read sees a non-Pending verdict and this loop leaves it alone.
+		cur, err := st.Findings().Get(ctx, f.ID)
+		if err != nil {
+			if log != nil {
+				log.Warn("finalize pending findings: reload finding", "scan", scanID, "finding", f.ID, "err", err)
+			}
+			continue
+		}
+		if cur == nil || cur.Verdict != domain.VerdictPending {
+			continue
+		}
+		cur.Verdict = domain.VerdictInconclusive
+		cur.Summary = appendSummaryNote(cur.Summary, pendingVerificationFinalNote)
+		cur.UpdatedAt = time.Now()
+		if err := st.Findings().Update(ctx, cur); err != nil {
+			if log != nil {
+				log.Warn("finalize pending findings: update finding", "scan", scanID, "finding", cur.ID, "err", err)
+			}
+			continue
+		}
+		finalized++
+	}
+	if finalized > 0 && log != nil {
+		log.Info("scan completion: finalized findings left pending by unfinished verification",
+			"scan", scanID, "findings", finalized)
+	}
+}
+
+// appendSummaryNote appends note to summary without duplicating it. An empty
+// summary becomes the note itself, so the reason is never hidden.
+func appendSummaryNote(summary, note string) string {
+	if note == "" || strings.Contains(summary, note) {
+		return summary
+	}
+	if strings.TrimSpace(summary) == "" {
+		return note
+	}
+	return strings.TrimRight(summary, " 	\r\n") + "; " + note
+}
+
 // mutate is the single path for read-modify-write of a scan row. It serializes
 // writers (scanMu), loads the current row, applies fn, stamps UpdatedAt, and
 // persists. fn may return errSkipWrite to leave the row untouched.
@@ -1700,11 +1790,29 @@ func (c *Controller) mutate(ctx context.Context, id domain.ID, fn func(*domain.S
 	if err != nil {
 		return nil, err
 	}
+	wasCompleted := sc.State == domain.ScanCompleted
 	if err := fn(sc); err != nil {
 		if errors.Is(err, errSkipWrite) {
 			return sc, nil
 		}
 		return nil, err
+	}
+	// Entering ScanCompleted is the last moment a Finding can still be
+	// verified, so it is also the moment to settle whatever is still Pending —
+	// BEFORE the completed row becomes visible, so no reader ever sees a
+	// completed scan that still advertises a pending verdict.
+	//
+	// The rollup is recomputed in the same write (the stats the caller passed
+	// in were snapshotted before finalization): otherwise a completed scan
+	// would ship Stats.FindingsInconclusive that does not count the findings
+	// this transition just finalized. Only the transition touches findings —
+	// a running or paused scan keeps its Pending rows so Resume can still
+	// verify them.
+	if !wasCompleted && sc.State == domain.ScanCompleted {
+		finalizePendingFindingsOnComplete(ctx, c.store, id, c.log)
+		fresh := c.snapshotStats(ctx, id)
+		fresh.AskedAtConfirmed = sc.Stats.AskedAtConfirmed
+		sc.Stats = fresh
 	}
 	sc.UpdatedAt = time.Now()
 	if err := c.store.Scans().Update(ctx, sc); err != nil {
