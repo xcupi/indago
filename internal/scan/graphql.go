@@ -10,9 +10,11 @@ package scan
 // The engine asks four questions, each with its own bounded request:
 //
 //	1. introspection   POST {"query":"{__schema{types{name}}}"}
-//	2. batching        POST {"query":"{a:__typename b:__typename c:__typename}"}
-//	                   POST [{"query":"{__typename}"},{"query":"{__typename}"}]
+//	                   GET  <endpoint>?query={__schema{types{name}}}
+//	2. batching        alias document {a:__typename b:__typename c:__typename}
+//	                   POST-only: [{"query":"{__typename}"},{"query":"{__typename}"}]
 //	3. verbose errors  POST {"query":"{__schema{queryTypee{name}}}"}
+//	                   GET  <endpoint>?query={__schema{queryTypee{name}}}
 //	4. GET acceptance  GET  <endpoint>?query={__typename}
 //	                   POST {"query":"{__typename}"} as text/plain
 //
@@ -32,13 +34,15 @@ package scan
 // the probe asked for. A response that merely echoes the request is not
 // evidence, and nothing here is decided by an LLM.
 //
-// The state-changing opt-in is consulted for POST transport. Without
-// AllowStateChanging, the engine runs a GET baseline and the GET query check
-// only; the POST-only checks (introspection, batching, verbose errors, and the
-// text/plain GET-check fallback) are recorded as skipped. With
-// AllowStateChanging, those read-only POST probes run too. Every document above
-// is still a constant read-only query, so even the opt-in path never sends a
-// mutation; the opt-in gates the transport method, not a change in intent.
+// The state-changing opt-in selects the transport, never the intent: every
+// document above is the same constant read-only query on either method. Without
+// AllowStateChanging the baseline itself is a GET, and once that GET answers as
+// GraphQL the endpoint has proven it executes queries supplied in the URL
+// query string — so introspection, alias batching and verbose-error probing run
+// as read-only GETs too. Only a sub-probe that genuinely cannot be expressed as
+// a GET (the JSON-array batch and the text/plain POST fallback) is recorded as
+// skipped. With AllowStateChanging the probes are POSTed and those sub-probes
+// may run as well.
 
 import (
 	"context"
@@ -67,10 +71,19 @@ const (
 	graphQLCheckVerboseErrors = "verbose_errors"
 	graphQLCheckGETQueries    = "get_queries"
 
-	// graphQLPostChecksSkippedReason is recorded on every check that needs a
-	// POST transport when the operator has not opted into state-changing
-	// methods. It is a coverage statement, not a verdict.
-	graphQLPostChecksSkippedReason = "POST transport requires AllowStateChanging; check skipped"
+	// Sub-probe identifiers. These never identify a whole check: they name the
+	// one transport shape inside a check that cannot be expressed as a
+	// read-only GET, and therefore is the only thing genuinely skipped when
+	// AllowStateChanging is off.
+	graphQLSubProbeArrayBatching = "batching_array"
+	graphQLSubProbeTextPlainPOST = "get_queries_text_plain"
+)
+
+// Reasons recorded on the sub-probes above. A coverage statement, not a
+// verdict.
+const (
+	graphQLArrayBatchingSkippedReason = "POST array batching skipped: AllowStateChanging is off"
+	graphQLTextPlainPOSTSkippedReason = "text/plain POST fallback skipped: AllowStateChanging is off"
 )
 
 // Probe documents. Constant on purpose — see the file header.
@@ -111,19 +124,25 @@ type graphQLCheckResult struct {
 }
 
 type graphQLDetail struct {
-	Engine            string               `json:"engine"`
-	Endpoint          string               `json:"endpoint"`
-	IsGraphQL         bool                 `json:"graphql_endpoint"`
-	BaselineMethod    string               `json:"baseline_method,omitempty"`
-	POSTChecksSkipped bool                 `json:"post_checks_skipped,omitempty"`
-	SkippedChecks     []string             `json:"skipped_checks,omitempty"`
-	BaselineStatus    int                  `json:"baseline_status,omitempty"`
-	TypeName          string               `json:"root_typename,omitempty"`
-	Checks            []graphQLCheckResult `json:"checks,omitempty"`
-	ConfirmedChecks   []string             `json:"confirmed_checks,omitempty"`
-	Verdict           domain.Verdict       `json:"verdict"`
-	Reason            string               `json:"reason,omitempty"`
-	EvidenceIDs       []domain.ID          `json:"evidence_ids,omitempty"`
+	Engine         string `json:"engine"`
+	Endpoint       string `json:"endpoint"`
+	IsGraphQL      bool   `json:"graphql_endpoint"`
+	BaselineMethod string `json:"baseline_method,omitempty"`
+	// POSTChecksSkipped reports that at least one probe that only exists on
+	// the POST transport was not sent because AllowStateChanging is off. It
+	// does NOT mean the checks themselves were skipped: with a GET baseline
+	// they run as read-only GETs.
+	POSTChecksSkipped bool `json:"post_checks_skipped,omitempty"`
+	// SkippedChecks lists the individual sub-probes that did not run, e.g.
+	// "batching_array". A check that ran over GET is never listed here.
+	SkippedChecks   []string             `json:"skipped_checks,omitempty"`
+	BaselineStatus  int                  `json:"baseline_status,omitempty"`
+	TypeName        string               `json:"root_typename,omitempty"`
+	Checks          []graphQLCheckResult `json:"checks,omitempty"`
+	ConfirmedChecks []string             `json:"confirmed_checks,omitempty"`
+	Verdict         domain.Verdict       `json:"verdict"`
+	Reason          string               `json:"reason,omitempty"`
+	EvidenceIDs     []domain.ID          `json:"evidence_ids,omitempty"`
 }
 
 type graphQLExecutor struct {
@@ -185,17 +204,13 @@ func (e *graphQLExecutor) Handle(ctx context.Context, job *domain.TestJob) error
 		d.Reason = "endpoint did not answer the __typename probe as a GraphQL API"
 		if !e.cfg.AllowStateChanging {
 			d.POSTChecksSkipped = true
-			d.Reason += " over GET; the POST baseline and POST-only checks are skipped because AllowStateChanging is off"
+			d.Reason += " over GET; the POST baseline and POST-only probes are skipped because AllowStateChanging is off"
 		}
 		e.persistGraphQLCase(ctx, job, ep, d, domain.TestCaseSkipped, domain.OutcomeSuccess, "graphql skipped: "+d.Reason)
 		return nil
 	}
 	d.IsGraphQL = true
 	d.TypeName = typename
-	if !e.cfg.AllowStateChanging {
-		d.POSTChecksSkipped = true
-		d.SkippedChecks = []string{graphQLCheckIntrospection, graphQLCheckBatching, graphQLCheckVerboseErrors}
-	}
 
 	d.Checks = append(d.Checks,
 		e.checkIntrospection(ctx, job, ep, &d),
@@ -209,20 +224,17 @@ func (e *graphQLExecutor) Handle(ctx context.Context, job *domain.TestJob) error
 			d.ConfirmedChecks = append(d.ConfirmedChecks, check.Name)
 		}
 	}
+	if len(d.SkippedChecks) > 0 {
+		d.POSTChecksSkipped = true
+	}
 	if len(d.ConfirmedChecks) == 0 {
 		d.Verdict = domain.VerdictRejected
-		d.Reason = "the endpoint speaks GraphQL but none of the exposure checks succeeded"
-		if d.POSTChecksSkipped {
-			d.Reason += "; POST-only checks skipped because AllowStateChanging is off"
-		}
+		d.Reason = "the endpoint speaks GraphQL but none of the exposure checks succeeded" + graphQLSkippedSuffix(d)
 		e.persistGraphQLCase(ctx, job, ep, d, domain.TestCaseCompleted, domain.OutcomeSuccess, graphQLCaseNote("graphql: no exposure check confirmed", d))
 		return nil
 	}
 	d.Verdict = domain.VerdictConfirmed
-	d.Reason = "confirmed GraphQL exposure: " + strings.Join(d.ConfirmedChecks, ", ")
-	if d.POSTChecksSkipped {
-		d.Reason += "; POST-only checks skipped because AllowStateChanging is off"
-	}
+	d.Reason = "confirmed GraphQL exposure: " + strings.Join(d.ConfirmedChecks, ", ") + graphQLSkippedSuffix(d)
 	e.persistGraphQLCase(ctx, job, ep, d, domain.TestCaseCompleted, domain.OutcomeSuccess, graphQLCaseNote("confirmed GraphQL exposure: "+strings.Join(d.ConfirmedChecks, ", "), d))
 	e.correlateGraphQL(ctx, job, ep, d)
 	return nil
@@ -243,25 +255,48 @@ func (e *graphQLExecutor) graphQLBaselineRequest(ep *domain.Endpoint) (*httpengi
 	return httpengine.GET(getURL), nil
 }
 
+// graphQLSkippedSuffix states, in prose, exactly which probes were skipped and
+// why. It is empty when no probe was withheld, so a fully exercised endpoint
+// never carries a coverage caveat.
+func graphQLSkippedSuffix(d graphQLDetail) string {
+	if !d.POSTChecksSkipped {
+		return ""
+	}
+	if len(d.SkippedChecks) == 0 {
+		return "; POST-only requests skipped because AllowStateChanging is off"
+	}
+	return "; POST-only probes skipped because AllowStateChanging is off: " + strings.Join(d.SkippedChecks, ", ")
+}
+
 // graphQLCaseNote makes the transport policy visible in the TestCase note, not
 // only in the JSON detail.
 func graphQLCaseNote(note string, d graphQLDetail) string {
-	if d.POSTChecksSkipped {
-		return note + " (POST-only checks skipped: AllowStateChanging is off)"
+	if suffix := graphQLSkippedSuffix(d); suffix != "" {
+		return note + " (" + strings.TrimPrefix(suffix, "; ") + ")"
 	}
 	return note
+}
+
+// graphQLProbeRequest builds the transport for one read-only probe document.
+// The document is identical either way; the opt-in only selects POST, and the
+// GET path is valid because the baseline already proved the endpoint executes
+// queries supplied in the URL query string.
+func (e *graphQLExecutor) graphQLProbeRequest(endpoint, query string) (*httpengine.Request, error) {
+	if e.cfg.AllowStateChanging {
+		return graphQLPOST(endpoint, query)
+	}
+	getURL, err := graphQLGETQueryURL(endpoint, query)
+	if err != nil {
+		return nil, err
+	}
+	return httpengine.GET(getURL), nil
 }
 
 // checkIntrospection asks for the type system. Confirmed only when the parsed
 // response actually carries a non-empty __schema.types array.
 func (e *graphQLExecutor) checkIntrospection(ctx context.Context, job *domain.TestJob, ep *domain.Endpoint, d *graphQLDetail) graphQLCheckResult {
 	res := graphQLCheckResult{Name: graphQLCheckIntrospection}
-	if !e.cfg.AllowStateChanging {
-		res.Skipped = true
-		res.Reason = graphQLPostChecksSkippedReason
-		return res
-	}
-	req, err := graphQLPOST(ep.URL, graphQLIntrospectionQuery)
+	req, err := e.graphQLProbeRequest(ep.URL, graphQLIntrospectionQuery)
 	if err != nil {
 		return res
 	}
@@ -288,16 +323,14 @@ func (e *graphQLExecutor) checkIntrospection(ctx context.Context, job *domain.Te
 
 // checkBatching proves the endpoint executes more than one operation per
 // request: three aliases in one document, and — only if that did not already
-// answer — two operations in one JSON array. Both are bounded at 3 and 2, so
-// the probe demonstrates the primitive without any amplification.
+// answer and the state-changing opt-in allows a POST — two operations in one
+// JSON array. The GET alias probe is a first-class read-only check: a GET
+// baseline already proved this endpoint executes queries from the URL query
+// string, so batching must be tested there too. Both shapes are bounded at 3
+// and 2, so the probe demonstrates the primitive without any amplification.
 func (e *graphQLExecutor) checkBatching(ctx context.Context, job *domain.TestJob, ep *domain.Endpoint, d *graphQLDetail) graphQLCheckResult {
 	res := graphQLCheckResult{Name: graphQLCheckBatching}
-	if !e.cfg.AllowStateChanging {
-		res.Skipped = true
-		res.Reason = graphQLPostChecksSkippedReason
-		return res
-	}
-	req, err := graphQLPOST(ep.URL, graphQLAliasBatchQuery)
+	req, err := e.graphQLProbeRequest(ep.URL, graphQLAliasBatchQuery)
 	if err != nil {
 		return res
 	}
@@ -314,6 +347,13 @@ func (e *graphQLExecutor) checkBatching(ctx context.Context, job *domain.TestJob
 				len(values), values["a"], values["b"], values["c"])
 			return res
 		}
+	}
+	if !e.cfg.AllowStateChanging {
+		// The array-batch probe is a JSON body request with no GET equivalent;
+		// record the sub-probe rather than pretending the check never ran.
+		res.Reason = graphQLArrayBatchingSkippedReason
+		d.SkippedChecks = append(d.SkippedChecks, graphQLSubProbeArrayBatching)
+		return res
 	}
 	// Array batching is the other shape (Apollo-style transport batching).
 	arrayReq, err := graphQLPOSTRaw(ep.URL, graphQLArrayBatchBody, "application/json")
@@ -341,12 +381,7 @@ func (e *graphQLExecutor) checkBatching(ctx context.Context, job *domain.TestJob
 // schema and its internals; a bare validation error is not enough to confirm.
 func (e *graphQLExecutor) checkVerboseErrors(ctx context.Context, job *domain.TestJob, ep *domain.Endpoint, d *graphQLDetail) graphQLCheckResult {
 	res := graphQLCheckResult{Name: graphQLCheckVerboseErrors}
-	if !e.cfg.AllowStateChanging {
-		res.Skipped = true
-		res.Reason = graphQLPostChecksSkippedReason
-		return res
-	}
-	req, err := graphQLPOST(ep.URL, graphQLVerboseErrorQuery)
+	req, err := e.graphQLProbeRequest(ep.URL, graphQLVerboseErrorQuery)
 	if err != nil {
 		return res
 	}
@@ -390,7 +425,8 @@ func (e *graphQLExecutor) checkGETQueries(ctx context.Context, job *domain.TestJ
 		}
 	}
 	if !e.cfg.AllowStateChanging {
-		res.Reason = "text/plain POST fallback skipped: AllowStateChanging is off"
+		res.Reason = graphQLTextPlainPOSTSkippedReason
+		d.SkippedChecks = append(d.SkippedChecks, graphQLSubProbeTextPlainPOST)
 		return res
 	}
 	// text/plain is the other "simple request" content type: no preflight, so
@@ -640,15 +676,22 @@ func graphQLPOSTRaw(endpoint, body, contentType string) (*httpengine.Request, er
 	return req, nil
 }
 
-// graphQLGETURL puts the probe into the query string without disturbing any
-// query the endpoint already carries.
+// graphQLGETURL puts the typename probe into the query string without
+// disturbing any query the endpoint already carries.
 func graphQLGETURL(endpoint string) (string, error) {
+	return graphQLGETQueryURL(endpoint, graphQLTypenameQuery)
+}
+
+// graphQLGETQueryURL builds <endpoint>?query=<url-encoded query>. It preserves
+// any query parameters the endpoint already carries (GraphQL endpoints mounted
+// behind a token or locale parameter are common) and replaces only "query".
+func graphQLGETQueryURL(endpoint, query string) (string, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return "", err
 	}
 	q := u.Query()
-	q.Set("query", graphQLTypenameQuery)
+	q.Set("query", query)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
