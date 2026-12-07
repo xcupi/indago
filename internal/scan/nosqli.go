@@ -41,6 +41,20 @@ package scan
 //     only remaining difference is the operator itself, so the server's query
 //     predicate — not merely the value — was changed by the caller.
 //
+//     A keyed-bracket control ("param[$eq]=indago_absent_...") guards that
+//     differential. It has exactly the param[key] key shape an operator uses,
+//     but $eq against a value no document carries is a strict NON-match on a
+//     real document database, so it MUST diverge from the baseline. A
+//     framework that binds "param[]" but silently ignores "param[anything]"
+//     — Spring MVC binds "destId" and strips a trailing "[]", yet treats
+//     "destId[$ne]" and "destId[$eq]" as unrelated, unknown request
+//     parameters — instead reproduces the baseline, and no operator
+//     differential may be counted there: the "match" came from the ignored
+//     key, not from query-operator semantics. The same guard applies to JSON
+//     bodies ({"param":{"$eq":"<absent>"}}): a server that drops an
+//     object-shaped field value and answers the unfiltered default page is
+//     rejected rather than confirmed.
+//
 // Transport errors, throttling and ordinary pages are never promoted to a
 // finding. A single signal is INCONCLUSIVE, never Confirmed.
 
@@ -70,9 +84,10 @@ const (
 	nosqliPriority = 48
 
 	// maxNoSQLiProbes bounds target requests per injection point: one baseline
-	// plus at most five probes (plain control, array control, empty array and
-	// two operator shapes). The engine stops as soon as two signals are
-	// confirmed, so a vulnerable point usually costs fewer.
+	// plus at most seven probes (plain control, keyed-bracket control, two
+	// array shapes, and up to three operator shapes for a JSON body). The
+	// engine stops as soon as two signals are confirmed, so a vulnerable point
+	// usually costs fewer.
 	maxNoSQLiProbes = 8
 )
 
@@ -126,11 +141,12 @@ var _ worker.Handler = (*nosqliExecutor)(nil)
 
 type nosqliAttempt struct {
 	Payload string `json:"payload"`
-	// Kind is control, array, array-empty, operator-ne or operator-gt.
+	// Kind is control, control-keyed, array, array-empty, operator-ne,
+	// operator-gt or operator-regex.
 	Kind string `json:"kind,omitempty"`
 	Key  string `json:"key,omitempty"`
-	// Role is control for the two benign controls and probe for anything that
-	// carries operator syntax.
+	// Role is control for the benign plain and keyed-bracket controls and
+	// probe for every shape or operator that carries bracket/operator syntax.
 	Role              string `json:"role,omitempty"`
 	Status            int    `json:"status,omitempty"`
 	BodyLength        int    `json:"body_length,omitempty"`
@@ -161,8 +177,17 @@ type nosqliDetail struct {
 	// ControlJudgeable records that the benign plain control returned a
 	// different page from the baseline, which is what makes the operator
 	// differential meaningful at all.
-	ControlJudgeable bool            `json:"control_judgeable"`
-	Attempts         []nosqliAttempt `json:"attempts,omitempty"`
+	ControlJudgeable bool `json:"control_judgeable"`
+	// KeyedControlIgnored records that the keyed bracket control (the same
+	// param[key] shape an operator uses, keyed to $eq with the absent marker)
+	// reproduced the baseline. A real document database cannot answer a match
+	// to $eq on a value no document carries, so that response identifies a
+	// framework that silently ignores unknown bracket keys (Spring MVC reads
+	// destId[$ne] / destId[$gt] / destId[$eq] as unrelated parameter names).
+	// Operator results at such a point are meaningless and no differential is
+	// counted.
+	KeyedControlIgnored bool            `json:"keyed_control_ignored,omitempty"`
+	Attempts            []nosqliAttempt `json:"attempts,omitempty"`
 	// ErrorSignals counts distinct probes that produced a recognized database
 	// error signature neither the baseline NOR the benign control carried.
 	// DifferentialSignals counts operator probes that reproduced the baseline
@@ -296,6 +321,35 @@ func nosqliJSONArrayProbes(paramName, absent string) []nosqliProbe {
 	}
 }
 
+// nosqliKeyedControlProbe is the keyed-bracket negative control for query
+// parameters: the exact param[key] key shape an operator uses, keyed to $eq
+// with the absent marker. $eq is strict equality, and no document carries that
+// marker, so a real document database MUST answer a no-match. A framework that
+// ignores unknown bracket keys (Spring MVC binds "param" and "param[]" but
+// reads "param[$eq]" as an unrelated, undeclared request parameter) answers
+// its default baseline instead — which is precisely the false positive this
+// control suppresses.
+//
+// $eq is stronger than an arbitrary non-operator key such as
+// "param[indago_noop]" for two reasons: it is in the SAME $-prefixed key
+// family as the probes it guards, so it detects exactly the "unknown
+// $-operator key ignored" mechanism, and it is semantically the exact
+// opposite of $ne/$gt (strict non-match instead of a broad match), so a real
+// engine cannot reproduce the baseline by accident.
+func nosqliKeyedControlProbe(paramName, absent string) nosqliProbe {
+	return nosqliProbe{Name: "keyed-control", Key: paramName + "[$eq]", Value: absent, Kind: "control-keyed"}
+}
+
+// nosqliJSONKeyedControlProbe is the JSON-body keyed control: an object value
+// carrying $eq against the absent marker. A real document database evaluates
+// it as a strict non-match; a server that silently drops object-shaped field
+// values and answers its unfiltered default page reproduces the baseline,
+// which suppresses every object-operator differential at that point.
+func nosqliJSONKeyedControlProbe(paramName, absent string) nosqliProbe {
+	raw, _ := json.Marshal(map[string]string{"$eq": absent})
+	return nosqliProbe{Name: "json-keyed-control", Key: paramName, Value: string(raw), JSONBody: raw, Kind: "control-keyed"}
+}
+
 // nosqliShapeJSONRequest rewrites ONE JSON body parameter of base into rawValue,
 // preserving all other JSON fields and headers.
 func nosqliShapeJSONRequest(base *httpengine.Request, paramName string, rawValue json.RawMessage) (*httpengine.Request, error) {
@@ -356,7 +410,7 @@ func nosqliShapeRequest(base *httpengine.Request, paramName, key, value string) 
 	// Remove every shape of the focused parameter: the plain value the
 	// baseline carried and any bracket form an earlier probe left behind.
 	q.Del(paramName)
-	for _, suffix := range []string{"[]", "[$ne]", "[$gt]"} {
+	for _, suffix := range []string{"[]", "[$ne]", "[$gt]", "[$eq]"} {
 		q.Del(paramName + suffix)
 	}
 	encoded := q.Encode()
@@ -504,11 +558,20 @@ func (e *nosqliExecutor) Handle(ctx context.Context, job *domain.TestJob) error 
 	// being explained by bracket syntax or by the value alone.
 	shapeControl := p.runArrayProbes(ctx, absent)
 
-	// Phase 3: read-only selection operators. Only meaningful when the plain
-	// control diverged (a nonexistent VALUE is distinguishable) and the array
+	// Phase 3: keyed-bracket negative control. It shares the exact param[key]
+	// key shape of an operator probe but is keyed to $eq against the absent
+	// marker, which a real engine can only answer with a no-match. If it
+	// instead reproduces the baseline, the server ignores unknown bracket keys
+	// entirely (Spring MVC) and every operator "match" would be an artifact of
+	// the ignored key, so no differential may be counted.
+	keyedControl := p.runKeyedControl(ctx, absent, shapeControl)
+
+	// Phase 4: read-only selection operators. Only meaningful when the plain
+	// control diverged (a nonexistent VALUE is distinguishable), the array
 	// control did not already reproduce the baseline (brackets ALONE are not
-	// the cause).
-	p.runOperators(ctx, absent, shapeControl)
+	// the cause), and the keyed control diverged (an operator-shaped KEY that
+	// must not match was actually evaluated).
+	p.runOperators(ctx, absent, shapeControl, keyedControl)
 
 	d.ConfirmedCount = d.ErrorSignals + d.DifferentialSignals
 	switch {
@@ -530,6 +593,9 @@ func (e *nosqliExecutor) Handle(ctx context.Context, job *domain.TestJob) error 
 	case d.DifferentialSignals == 1:
 		d.Verdict = domain.VerdictInconclusive
 		d.Reason = "one operator differential was observed; a second independent operator is required"
+	case d.KeyedControlIgnored:
+		d.Verdict = domain.VerdictRejected
+		d.Reason = "a keyed bracket control (the same param[key] shape as an operator, keyed to $eq with the absent value) reproduced the baseline, so the server ignores unknown bracket keys and operator results cannot be attributed to query-operator semantics"
 	case !d.ControlJudgeable:
 		d.Verdict = domain.VerdictRejected
 		d.Reason = "a benign nonexistent value returned the baseline page, so an operator differential cannot be distinguished from ordinary empty-result handling"
@@ -712,22 +778,94 @@ func (p *nosqliProber) runArrayProbes(ctx context.Context, absent string) *httpe
 	return shapeControl
 }
 
+// runKeyedControl sends the keyed-bracket negative control: the same
+// param[key] key shape an operator probe uses, but keyed to $eq with the
+// absent marker. $eq is strict equality, so a real document database cannot
+// match any document (none carries the marker) and the response MUST diverge
+// from the baseline. When it instead reproduces the baseline, the server is
+// ignoring unknown bracket keys altogether — Spring MVC binds "destId" and
+// strips a trailing "[]", yet reads "destId[$ne]", "destId[$gt]" and
+// "destId[$eq]" as unrelated, undeclared request parameters — and an operator
+// "match" would be an artifact of the ignored key, not of query semantics.
+//
+// It returns true only when the control clearly diverged (the key was actually
+// evaluated and answered a no-match), which is the precondition for counting
+// operator differentials. Its error signatures are suppressed like the plain
+// control's: a control is never evidence.
+func (p *nosqliProber) runKeyedControl(ctx context.Context, absent string, shapeControl *httpengine.Response) bool {
+	if p.throttled || !p.d.ControlJudgeable || p.d.ErrorSignals >= 2 {
+		return false
+	}
+	if shapeControl != nil && nosqliMatchesBaseline(p.base, shapeControl) {
+		// Bracket syntax alone already reproduces the baseline, so no operator
+		// result could attribute anything to operator semantics; the control
+		// request would be wasted.
+		return false
+	}
+	probe := nosqliKeyedControlProbe(p.focus.Name, absent)
+	if p.focus.Location == domain.LocationJSON {
+		probe = nosqliJSONKeyedControlProbe(p.focus.Name, absent)
+	}
+	if !p.budgetLeft() {
+		return false
+	}
+	attempt := nosqliAttempt{Payload: probe.Value, Kind: probe.Kind, Role: "control", Key: probe.Key}
+	resp, outcome := p.sendShape(ctx, probe, "nosqli keyed-bracket control")
+	if resp != nil {
+		attempt.Status = resp.Status
+		attempt.BodyLength = len(resp.Body)
+	}
+	if p.throttledNow(resp, outcome) {
+		p.d.Attempts = append(p.d.Attempts, attempt)
+		return false
+	}
+	if outcome != domain.OutcomeSuccess || resp == nil {
+		p.d.Attempts = append(p.d.Attempts, attempt)
+		return false
+	}
+	attempt.MatchesBaseline = nosqliMatchesBaseline(p.base, resp)
+	attempt.DivergesBaseline = nosqliDivergesFromBaseline(p.base, resp)
+	p.d.Attempts = append(p.d.Attempts, attempt)
+	// A signature the keyed shape alone provokes is a shape artifact, not
+	// operator evidence: suppress it for every later probe.
+	if p.controlErrs == nil {
+		p.controlErrs = map[string]bool{}
+	}
+	for label := range nosqlErrorSignaturesIn(resp.Body) {
+		p.controlErrs[label] = true
+	}
+	if attempt.MatchesBaseline {
+		p.d.KeyedControlIgnored = true
+		return false
+	}
+	return attempt.DivergesBaseline
+}
+
 // runOperators sends the read-only selection operators. A probe counts as a
 // differential only when:
 //
 //   - the plain benign control diverged from the baseline (a nonexistent VALUE
 //     is distinguishable at all),
 //   - the array control did NOT reproduce the baseline (bracket syntax alone
-//     is not the cause), and
+//     is not the cause),
+//   - the keyed-bracket control diverged (an operator-shaped KEY that must be
+//     a strict non-match was actually evaluated, rather than silently ignored
+//     as an unknown parameter), and
 //   - the operator reproduced the baseline, or returned a clearly larger
 //     result than the array control with the same status.
-func (p *nosqliProber) runOperators(ctx context.Context, absent string, shapeControl *httpengine.Response) {
+func (p *nosqliProber) runOperators(ctx context.Context, absent string, shapeControl *httpengine.Response, keyedControl bool) {
 	if p.throttled || !p.d.ControlJudgeable || p.d.ErrorSignals >= 2 {
 		return
 	}
 	if shapeControl != nil && nosqliMatchesBaseline(p.base, shapeControl) {
 		// Brackets alone already return the baseline page, so an operator
 		// match would prove nothing about operator semantics.
+		return
+	}
+	if !keyedControl {
+		// The keyed control either reproduced the baseline (unknown bracket
+		// keys are ignored) or was inconclusive; either way an operator
+		// "match" could not be attributed to query semantics.
 		return
 	}
 	probes := nosqliOperatorProbes(p.focus.Name, absent)

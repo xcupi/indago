@@ -2,14 +2,15 @@ package scan
 
 // NoSQL query-operator engine tests: the two deterministic signals it may use
 // (a NEW document-database error signature, a control-checked operator
-// differential), the guards that keep a benign control value or a state-
-// changing endpoint from being promoted to a finding, and the opt-in enqueue
-// contract.
+// differential), the guards that keep a benign control value, an ignored
+// bracket key or a state-changing endpoint from being promoted to a finding,
+// and the opt-in enqueue contract.
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -786,5 +787,249 @@ func TestNoSQLiEnqueueJSONBodyRespectsAllowStateChanging(t *testing.T) {
 				t.Fatalf("enqueued %d JSON NoSQLi jobs, want %d", len(jobs), tc.want)
 			}
 		})
+	}
+}
+
+// --- keyed-bracket negative control ----------------------------------------
+
+// Observed live on OWASP WebGoat (Spring MVC) at
+// GET /WebGoat/OpenRedirect/safe?destId=<value>:
+//
+//	no destId           -> 200, the handler's default page
+//	destId=not-an-int   -> 400, the Integer binding rejects the value
+//	destId[]=not-an-int -> 400, Spring strips "[]", binds destId and fails
+//	destId[$ne]=...     -> 200, the DEFAULT page: "destId[$ne]" is an unknown
+//	                       request parameter and is silently ignored
+//	destId[$gt]=        -> 200, the default page, for the same reason
+//	destId[$eq]=...     -> 200, the default page, for the same reason
+//
+// The old differential only compared against "destId[]", so $ne/$gt
+// "reproduced the baseline" and the endpoint was falsely confirmed. The
+// keyed-bracket control ($eq with the absent value — strict equality to a value
+// no document carries, which a real engine MUST answer with a no-match)
+// reproduces the baseline too, proving the key was ignored, so nothing is
+// confirmed.
+func TestNoSQLiSpringStyleIgnoredBracketKeyProducesNoFinding(t *testing.T) {
+	const baselinePage = `<html><body><h1>Open Redirect Safe</h1><p>Destination not supplied.</p></body></html>`
+	const badRequest = `{"timestamp":"2026-01-01T00:00:00.000+00:00","status":400,"error":"Bad Request","path":"/WebGoat/OpenRedirect/safe"}`
+
+	var keyedControl, operators atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if _, ok := q["destId[$eq]"]; ok {
+			keyedControl.Add(1)
+		}
+		for _, key := range []string{"destId[$ne]", "destId[$gt]", "destId[$regex]"} {
+			if _, ok := q[key]; ok {
+				operators.Add(1)
+			}
+		}
+		// Spring binds destId as an Integer. A trailing "[]" is stripped
+		// before binding, so "destId[]" is also destId and fails identically.
+		if raw, ok := q["destId[]"]; ok {
+			_ = raw
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, badRequest)
+			return
+		}
+		if raw, ok := q["destId"]; ok && len(raw) > 0 && raw[0] != "1" {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, badRequest)
+			return
+		}
+		// Every "destId[...]" key is an undeclared request parameter: Spring
+		// ignores it and the handler sees no destId at all.
+		fmt.Fprint(w, baselinePage)
+	}))
+	defer srv.Close()
+
+	// Sanity-check the mock's premise: the operator shapes the old engine
+	// trusted really do reproduce the baseline verbatim here.
+	resp, err := http.Get(srv.URL + "/WebGoat/OpenRedirect/safe?destId%5B%24ne%5D=indago_absent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != baselinePage {
+		t.Fatalf("operator shape = %d %q, want the 200 baseline page", resp.StatusCode, body)
+	}
+	// The sanity request above is itself an operator shape; only what the
+	// engine sends afterwards counts.
+	operatorShapesBefore := operators.Load()
+
+	env := newScanEnv(t)
+	ep := env.endpoint(srv.URL+"/WebGoat/OpenRedirect/safe?destId=1", domain.MethodGET)
+	focus := env.param(ep, "destId", domain.LocationQuery, "1")
+	ip := env.injection(ep, focus)
+	runNoSQLiJob(t, nosqliExecutorFor(t, env, ExecutorConfig{}), env, ep, focus, ip)
+
+	if findings := findingsByClass(t, env, domain.VulnNoSQLi); len(findings) != 0 {
+		t.Fatalf("a server that ignores unknown bracket keys must not be confirmed: %+v", findings)
+	}
+	var detail nosqliDetail
+	if err := json.Unmarshal(nosqliCase(t, env).Detail, &detail); err != nil {
+		t.Fatalf("test case detail: %v", err)
+	}
+	if detail.Verdict != domain.VerdictRejected {
+		t.Fatalf("verdict = %s, want rejected", detail.Verdict)
+	}
+	if !detail.KeyedControlIgnored {
+		t.Fatalf("detail = %+v, want the keyed control recorded as ignored", detail)
+	}
+	if detail.DifferentialSignals != 0 {
+		t.Fatalf("differentials = %d, want zero: no operator was ever evaluated", detail.DifferentialSignals)
+	}
+	if keyedControl.Load() != 1 {
+		t.Fatalf("keyed control requests = %d, want exactly 1", keyedControl.Load())
+	}
+	if operators.Load() != operatorShapesBefore {
+		t.Fatalf("operator requests = %d, want %d once the keyed control proved the key is ignored",
+			operators.Load(), operatorShapesBefore)
+	}
+	var recorded bool
+	for _, a := range detail.Attempts {
+		if a.Kind == "control-keyed" {
+			recorded = a.MatchesBaseline && a.Status == http.StatusOK
+		}
+	}
+	if !recorded {
+		t.Fatalf("attempts = %+v, want the keyed control recorded as matching the baseline", detail.Attempts)
+	}
+}
+
+// The same keyed control must not suppress a real document database: on an
+// Express/qs + MongoDB app, $eq against the absent value is a strict non-match
+// (so the keyed control diverges), while $ne and $gt match. Confirmation must
+// still happen from two independent operators.
+func TestNoSQLiExpressStyleKeyedControlStillConfirms(t *testing.T) {
+	const full = `<html><body><ul>` +
+		`<li>widget alpha</li><li>widget beta</li><li>widget gamma</li><li>widget delta</li>` +
+		`<li>widget epsilon</li><li>widget zeta</li><li>widget eta</li><li>widget theta</li>` +
+		`</ul></body></html>`
+	const empty = `<html><body><p>No results.</p></body></html>`
+
+	var eqSeen atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if _, ok := q["q[$eq]"]; ok {
+			// Strict equality to a value no document carries: no match.
+			eqSeen.Store(true)
+			fmt.Fprint(w, empty)
+			return
+		}
+		if _, ok := q["q[$ne]"]; ok {
+			fmt.Fprint(w, full)
+			return
+		}
+		if _, ok := q["q[$gt]"]; ok {
+			fmt.Fprint(w, full)
+			return
+		}
+		if _, ok := q["q[]"]; ok {
+			fmt.Fprint(w, empty)
+			return
+		}
+		if q.Get("q") == "widget" {
+			fmt.Fprint(w, full)
+			return
+		}
+		fmt.Fprint(w, empty)
+	}))
+	defer srv.Close()
+
+	env := newScanEnv(t)
+	ep := env.endpoint(srv.URL+"/search?q=widget", domain.MethodGET)
+	focus := env.param(ep, "q", domain.LocationQuery, "widget")
+	ip := env.injection(ep, focus)
+	runNoSQLiJob(t, nosqliExecutorFor(t, env, ExecutorConfig{}), env, ep, focus, ip)
+
+	findings := findingsByClass(t, env, domain.VulnNoSQLi)
+	if len(findings) != 1 || findings[0].Verdict != domain.VerdictConfirmed {
+		t.Fatalf("findings = %+v, want one confirmed operator differential", findings)
+	}
+	var detail nosqliDetail
+	if err := json.Unmarshal(nosqliCase(t, env).Detail, &detail); err != nil {
+		t.Fatalf("test case detail: %v", err)
+	}
+	if detail.KeyedControlIgnored {
+		t.Fatalf("detail = %+v, a real engine must not be treated as key-ignoring", detail)
+	}
+	if detail.DifferentialSignals != 2 {
+		t.Fatalf("differentials = %d, want 2", detail.DifferentialSignals)
+	}
+	if !eqSeen.Load() {
+		t.Fatal("the keyed $eq control was never sent")
+	}
+	var diverged bool
+	for _, a := range detail.Attempts {
+		if a.Kind == "control-keyed" {
+			diverged = a.DivergesBaseline
+		}
+	}
+	if !diverged {
+		t.Fatalf("attempts = %+v, want the keyed control recorded as diverging", detail.Attempts)
+	}
+}
+
+// The JSON-body guard: a server that cannot bind an object-shaped field drops
+// the filter and answers its unfiltered default page, while string and array
+// values are applied as filters. Before the keyed control, every object
+// operator "reproduced the baseline" and a JSON endpoint that never evaluated
+// an operator was falsely confirmed.
+func TestNoSQLiJSONObjectValueIgnoredProducesNoFinding(t *testing.T) {
+	const matched = `{"ok":true,"user":"alice","roles":["admin","editor"],"profile":{"email":"alice@example.test","tier":"enterprise"}}`
+	const denied = `{"ok":false}`
+
+	var operators atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch v := body["filter"].(type) {
+		case string:
+			if v == "active" {
+				fmt.Fprint(w, matched)
+				return
+			}
+			fmt.Fprint(w, denied)
+		case []any:
+			// Array values are joined into a plain filter string: no match.
+			fmt.Fprint(w, denied)
+		case map[string]any:
+			// Object values cannot be bound to the String filter field, so the
+			// filter is dropped and the default listing is returned.
+			operators.Add(1)
+			fmt.Fprint(w, matched)
+		default:
+			fmt.Fprint(w, matched)
+		}
+	}))
+	defer srv.Close()
+
+	env := newScanEnv(t)
+	ep := nosqliJSONEndpoint(t, env, srv.URL+"/api/items", domain.MethodPOST)
+	focus := env.param(ep, "filter", domain.LocationJSON, "active")
+	ip := env.injection(ep, focus)
+	runNoSQLiJob(t, nosqliExecutorFor(t, env, ExecutorConfig{AllowStateChanging: true}), env, ep, focus, ip)
+
+	if findings := findingsByClass(t, env, domain.VulnNoSQLi); len(findings) != 0 {
+		t.Fatalf("a server that drops object-shaped values must not be confirmed: %+v", findings)
+	}
+	var detail nosqliDetail
+	if err := json.Unmarshal(nosqliCase(t, env).Detail, &detail); err != nil {
+		t.Fatalf("test case detail: %v", err)
+	}
+	if detail.Verdict != domain.VerdictRejected || !detail.KeyedControlIgnored {
+		t.Fatalf("detail = %+v, want rejected with the keyed control ignored", detail)
+	}
+	if operators.Load() != 1 {
+		t.Fatalf("object-shaped probes = %d, want only the keyed control", operators.Load())
 	}
 }
